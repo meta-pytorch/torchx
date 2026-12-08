@@ -601,11 +601,11 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # NOTE: Handles multiple job ID formats due to SLURM version differences.
         # Different clusters use heterogeneous (+) vs regular (.) job ID formats.
         try:
-            output = subprocess.check_output(
+            raw_output = subprocess.check_output(
                 ["sacct", "--parsable2", "-j", app_id],
                 stderr=PIPE,
                 encoding="utf-8",
-            ).split("\n")
+            )
         except CalledProcessError as e:
             log.info(
                 "unable to get job info for `{}` with `sacct` ({})".format(
@@ -614,6 +614,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             )
             return None
 
+        output = raw_output.rstrip("\n").split("\n")
         if len(output) <= 1:
             return None
 

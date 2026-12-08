@@ -398,6 +398,16 @@ fi
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args, call(["scancel", "1234"], check=True))
 
+    @patch(DESCRIBE_SQUEUE, return_value=None)
+    @patch(
+        "subprocess.check_output",
+        return_value="JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode\n",
+    )
+    def test_describe_sacct_missing_job(self, _: MagicMock, __: MagicMock) -> None:
+        scheduler = create_scheduler("foo")
+
+        self.assertIsNone(scheduler.describe(app_id="1853"))
+
     @patch(DESCRIBE_SQUEUE, side_effect=CALLED_PROCESS_ERROR)
     @patch("subprocess.check_output")
     def test_describe_sacct_completed(
