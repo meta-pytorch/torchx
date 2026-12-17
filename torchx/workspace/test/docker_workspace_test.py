@@ -114,8 +114,26 @@ class DockerWorkspaceMockTest(unittest.TestCase):
             cfg={"image_repo": "example.com/repo", "quiet": "true"},
         )
         self.assertEqual(client.api.build.call_count, 1)
+        client.images.pull.assert_called_once_with("example.com/repo:hasha")
         self.assertEqual(role.image, image_id)
         self.assertEqual(mock_log.info.call_count, 2)
+
+    def test_custom_dockerfile_does_not_pull_role_image(self) -> None:
+        fs = fsspec.filesystem("memory")
+        fs.makedirs("custom_dockerfile", exist_ok=True)
+        with fs.open("custom_dockerfile/Dockerfile.torchx", "wb") as f:
+            f.write(b"FROM python:3.12\n")
+
+        client = MagicMock()
+        client.api.build.return_value = [{"aux": {"ID": "sha256:built"}}]
+        workspace = DockerWorkspaceMixin(docker_client=client)
+        role = Role(name="b", image="not-a-real-image")
+        workspace.build_workspace_and_update_role(
+            role=role, workspace="memory://custom_dockerfile", cfg={}
+        )
+
+        client.images.pull.assert_not_called()
+        self.assertEqual(role.image, "sha256:built")
 
     @patch("torchx.workspace.docker_workspace.log")
     def test_build_updates_role_image_even_if_current_image_in_repo(
@@ -208,7 +226,9 @@ class DockerWorkspaceMockTest(unittest.TestCase):
             """
             )
 
-        with _build_context("img", "memory://dockerignore") as f:
+        context, has_custom_dockerfile = _build_context("img", "memory://dockerignore")
+        self.assertFalse(has_custom_dockerfile)
+        with context as f:
             with tarfile.open(fileobj=f, mode="r") as tf:
                 self.assertCountEqual(
                     tf.getnames(),
@@ -253,7 +273,9 @@ class DockerWorkspaceMockTest(unittest.TestCase):
                     """
             )
 
-        with _build_context("img", "memory://dockerignore") as f:
+        context, has_custom_dockerfile = _build_context("img", "memory://dockerignore")
+        self.assertTrue(has_custom_dockerfile)
+        with context as f:
             with tarfile.open(fileobj=f, mode="r") as tf:
                 self.assertCountEqual(
                     tf.getnames(),
@@ -273,7 +295,9 @@ class DockerWorkspaceMockTest(unittest.TestCase):
             Path(os.path.join(tmpDirName, "foo_644")).touch(mode=0o644, exist_ok=True)
             Path(os.path.join(tmpDirName, "foo_755")).touch(mode=0o755, exist_ok=True)
 
-            with _build_context("img", tmpDirName) as f:
+            context, has_custom_dockerfile = _build_context("img", tmpDirName)
+            self.assertFalse(has_custom_dockerfile)
+            with context as f:
                 with tarfile.open(fileobj=f, mode="r") as tf:
                     self.assertEqual(stat.S_IMODE(tf.getmember("foo_644").mode), 0o644)
                     self.assertEqual(stat.S_IMODE(tf.getmember("foo_755").mode), 0o755)
