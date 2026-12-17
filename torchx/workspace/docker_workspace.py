@@ -96,17 +96,18 @@ class DockerWorkspaceMixin(WorkspaceMixin[dict[str, tuple[str, str]]]):
         updates ``role.image`` with the resulting image id.
         """
 
-        context = _build_context(role.image, workspace)
+        context, has_custom_dockerfile = _build_context(role.image, workspace)
 
         try:
-            try:
-                self._docker_client.images.pull(role.image)
-            except Exception as e:
-                log.warning(
-                    "failed to pull image `%s`, falling back to local: %s",
-                    role.image,
-                    e,
-                )
+            if not has_custom_dockerfile:
+                try:
+                    self._docker_client.images.pull(role.image)
+                except Exception as e:
+                    log.warning(
+                        "failed to pull image `%s`, falling back to local: %s",
+                        role.image,
+                        e,
+                    )
             log.info("Building workspace docker image (this may take a while)...")
             build_events = self._docker_client.api.build(
                 fileobj=context,
@@ -228,7 +229,7 @@ def print_push_events(
             stream.write(f"{HEADER}{status}\n")
 
 
-def _build_context(img: str, workspace: str) -> IO[bytes]:
+def _build_context(img: str, workspace: str) -> tuple[IO[bytes], bool]:
     # f is closed by parent, NamedTemporaryFile auto closes on GC
     f = tempfile.NamedTemporaryFile(  # noqa P201
         prefix="torchx-context",
@@ -237,12 +238,13 @@ def _build_context(img: str, workspace: str) -> IO[bytes]:
 
     with tarfile.open(fileobj=f, mode="w") as tf:
         _copy_to_tarfile(workspace, tf)
-        if TORCHX_DOCKERFILE not in tf.getnames():
+        has_custom_dockerfile = TORCHX_DOCKERFILE in tf.getnames()
+        if not has_custom_dockerfile:
             info = tarfile.TarInfo(TORCHX_DOCKERFILE)
             info.size = len(DEFAULT_DOCKERFILE)
             tf.addfile(info, io.BytesIO(DEFAULT_DOCKERFILE))
     f.seek(0)
-    return f
+    return f, has_custom_dockerfile
 
 
 def _copy_to_tarfile(workspace: str, tf: tarfile.TarFile) -> None:
