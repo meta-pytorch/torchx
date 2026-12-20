@@ -1167,6 +1167,21 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             {},
         )
 
+    @patch(LOCAL_SCHED_DEVICE_COUNT, return_value=2)
+    def test_auto_set_CUDA_VISIBLE_DEVICES_with_unspecified_resources(
+        self, _: MagicMock
+    ) -> None:
+        # An auxiliary role with the default NULL_RESOURCE requests no GPUs.
+        helper = Role("helper", image=self.test_dir, entrypoint="true", num_replicas=2)
+        self.assert_CUDA_VISIBLE_DEVICES(
+            self.dryrun(helper, self.role("worker", replicas=2, gpu=1)),
+            {"worker": ["0", "1"]},
+        )
+        self.assert_CUDA_VISIBLE_DEVICES(
+            self.dryrun(helper, self.role("worker", replicas=3, gpu=1)),
+            {},
+        )
+
     @patch(LOCAL_SCHED_DEVICE_COUNT, return_value=8)
     def test_auto_set_CUDA_VISIBLE_DEVICES_no_requested_gpus(
         self, _: MagicMock

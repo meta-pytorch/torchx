@@ -897,11 +897,12 @@ class LocalScheduler(Scheduler[Opts]):
 
         """
 
-        total_requested_gpus = 0  # total number of gpus for the app
-
-        for role in app.roles:
-            gpus = role.num_replicas * role.resource.gpu
-            total_requested_gpus += gpus
+        # Match the assignment loop below. The default NULL_RESOURCE has gpu=-1.
+        total_requested_gpus = sum(
+            role.num_replicas * role.resource.gpu
+            for role in app.roles
+            if role.resource.gpu > 0
+        )
 
         if not cfg.auto_set_cuda_visible_devices or total_requested_gpus <= 0:
             if total_requested_gpus > 0:
