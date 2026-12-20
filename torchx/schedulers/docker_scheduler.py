@@ -10,6 +10,8 @@ import logging
 import os.path
 import re
 import tempfile
+import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
@@ -86,6 +88,7 @@ LABEL_VERSION: str = DockerWorkspaceMixin.LABEL_VERSION
 LABEL_APP_ID: str = "torchx.pytorch.org/app-id"
 LABEL_ROLE_NAME: str = "torchx.pytorch.org/role-name"
 LABEL_REPLICA_ID: str = "torchx.pytorch.org/replica-id"
+LABEL_LAUNCH_ID: str = "torchx.pytorch.org/launch-id"
 
 NETWORK = "torchx"
 
@@ -141,6 +144,46 @@ class Opts(StructuredOpts):
     """If true runs the container with elevated permissions. Equivalent to running with `docker run --privileged`."""
 
 
+def _remove_failed_launch(container: "Container") -> None:
+    try:
+        container.remove(force=True)
+    except Exception:
+        # Continue rolling back other replicas and preserve the launch error.
+        log.warning("failed to remove container `%s`", container.id, exc_info=True)
+
+
+def _create_replica(client: "DockerClient", container: DockerContainer) -> "Container":
+    from docker.errors import ImageNotFound, NotFound
+
+    kwargs = container.kwargs.copy()
+    name = kwargs.get("name")
+    labels = kwargs.get("labels", {})
+    launch_id = uuid.uuid4().hex
+    if isinstance(labels, dict):
+        # The same dryrun can be submitted more than once.
+        kwargs["labels"] = {**labels, LABEL_LAUNCH_ID: launch_id}
+
+    try:
+        return client.containers.create(
+            container.image, container.command, detach=True, **kwargs
+        )
+    except ImageNotFound:
+        raise  # The caller will pull the image and retry.
+    except BaseException:
+        # docker-py also inspects the new container before returning its handle.
+        # Either HTTP response can be lost after Docker has reserved the name.
+        if isinstance(name, str) and isinstance(labels, dict):
+            try:
+                replica = client.containers.get(name)
+                if replica.labels.get(LABEL_LAUNCH_ID) == launch_id:
+                    _remove_failed_launch(replica)
+            except NotFound:
+                pass
+            except Exception:
+                log.warning("failed to inspect container `%s`", name, exc_info=True)
+        raise
+
+
 class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
     """
     DockerScheduler is a TorchX scheduling interface to Docker.
@@ -190,6 +233,8 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
         super().__init__("docker", session_name)
 
     def schedule(self, dryrun_info: AppDryRunInfo[DockerJob, Opts]) -> str:
+        from docker.errors import ImageNotFound
+
         client = self._docker_client
 
         req = dryrun_info.request
@@ -210,13 +255,21 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
 
         ensure_network(self._docker_client)
 
-        for container in req.containers:
-            client.containers.run(
-                container.image,
-                container.command,
-                detach=True,
-                **container.kwargs,
-            )
+        with ExitStack() as rollback:
+            for container in req.containers:
+                # run(detach=True) returns the handle only after start succeeds.
+                # Register cleanup as soon as we own the container instead.
+                try:
+                    replica = _create_replica(client, container)
+                except ImageNotFound:
+                    # Preserve docker-py's pull-and-retry behavior.
+                    client.images.pull(
+                        container.image, platform=container.kwargs.get("platform")
+                    )
+                    replica = _create_replica(client, container)
+                rollback.callback(_remove_failed_launch, replica)
+                replica.start()
+            rollback.pop_all()
 
         return req.app_id
 
