@@ -10,7 +10,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta
 from typing import cast
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound
 from docker.models.containers import Container, ContainerCollection
@@ -21,6 +21,7 @@ from torchx import specs
 from torchx.schedulers.api import ListAppResponse, Scheduler, Stream
 from torchx.schedulers.docker_scheduler import (
     LABEL_APP_ID,
+    LABEL_LAUNCH_ID,
     LABEL_REPLICA_ID,
     LABEL_ROLE_NAME,
     DockerContainer,
@@ -400,9 +401,14 @@ class DockerSchedulerTest(unittest.TestCase):
         ensure_network_ctx.assert_called_once_with(client)
         self.assertEqual(
             [
-                call("sha256:0123", ["echo"], detach=True, name="c0"),
-                call("pytorch/torchx:latest", ["echo"], detach=True, name="c1"),
-                call("pytorch/torchx:latest", ["echo"], detach=True, name="c2"),
+                call(
+                    c.image,
+                    c.command,
+                    detach=True,
+                    labels={LABEL_LAUNCH_ID: ANY},
+                    **c.kwargs,
+                )
+                for c in job.containers
             ],
             client.containers.create.call_args_list,
             msg="every container must be started detached with its dryrun kwargs",
@@ -474,6 +480,60 @@ class DockerSchedulerTest(unittest.TestCase):
                     client.api.remove_container.call_args_list,
                     [call(cid, force=True) for cid in ids],
                 )
+
+    def test_schedule_create_inspection_failure(self) -> None:
+        # docker-py inspects the new ID before returning a Container. If the
+        # inspect fails, a retry may find an earlier attempt under the same name.
+        labels = {LABEL_APP_ID: "app_id_1", LABEL_REPLICA_ID: "0"}
+        job = DockerJob(
+            "app_id_1",
+            [
+                DockerContainer(
+                    "trainer", ["train"], {"name": "worker", "labels": labels}
+                )
+            ],
+        )
+        client = MagicMock()
+        client.containers = ContainerCollection(client=client)
+        client.api._version = "1.45"
+        client.api.create_container.side_effect = [
+            {"Id": "older"},
+            {"Id": "created"},
+            {"Id": "created"},
+        ]
+        error = APIError("inspect failed")
+        with (
+            patch.object(DockerScheduler, "_docker_client", client),
+            patch("torchx.schedulers.docker_scheduler.ensure_network"),
+        ):
+            client.api.inspect_container.return_value = {"Id": "older"}
+            self.scheduler.schedule(AppDryRunInfo(job, repr))
+            previous = client.api.create_container.call_args.kwargs["labels"]
+            client.api.start.reset_mock()
+
+            def inspect(cid: str) -> dict[str, object]:
+                if cid == "created":
+                    raise error
+                current = client.api.create_container.call_args.kwargs["labels"]
+                return {
+                    "Id": "created" if owned else "older",
+                    "Config": {"Labels": current if owned else previous},
+                }
+
+            client.api.inspect_container.side_effect = inspect
+            for owned in (False, True):
+                with self.subTest(owned=owned):
+                    with self.assertRaises(APIError) as raised:
+                        self.scheduler.schedule(AppDryRunInfo(job, repr))
+                    self.assertIs(raised.exception, error)
+                    if owned:
+                        client.api.remove_container.assert_called_once_with(
+                            "created", force=True
+                        )
+                    else:
+                        client.api.remove_container.assert_not_called()
+            client.api.start.assert_not_called()
+            self.assertEqual(labels, {LABEL_APP_ID: "app_id_1", LABEL_REPLICA_ID: "0"})
 
     def test_schedule_retries_create_on_missing_image(self) -> None:
         job = DockerJob("app_id_1", [DockerContainer("trainer", ["train"], {})])

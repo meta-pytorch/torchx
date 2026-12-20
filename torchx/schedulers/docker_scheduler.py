@@ -10,10 +10,10 @@ import logging
 import os.path
 import re
 import tempfile
+import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 import yaml
@@ -88,6 +88,7 @@ LABEL_VERSION: str = DockerWorkspaceMixin.LABEL_VERSION
 LABEL_APP_ID: str = "torchx.pytorch.org/app-id"
 LABEL_ROLE_NAME: str = "torchx.pytorch.org/role-name"
 LABEL_REPLICA_ID: str = "torchx.pytorch.org/replica-id"
+LABEL_LAUNCH_ID: str = "torchx.pytorch.org/launch-id"
 
 NETWORK = "torchx"
 
@@ -149,6 +150,38 @@ def _remove_failed_launch(container: "Container") -> None:
     except Exception:
         # Continue rolling back other replicas and preserve the launch error.
         log.warning("failed to remove container `%s`", container.id, exc_info=True)
+
+
+def _create_replica(client: "DockerClient", container: DockerContainer) -> "Container":
+    from docker.errors import ImageNotFound, NotFound
+
+    kwargs = container.kwargs.copy()
+    name = kwargs.get("name")
+    labels = kwargs.get("labels", {})
+    launch_id = uuid.uuid4().hex
+    if isinstance(labels, dict):
+        # The same dryrun can be submitted more than once.
+        kwargs["labels"] = {**labels, LABEL_LAUNCH_ID: launch_id}
+
+    try:
+        return client.containers.create(
+            container.image, container.command, detach=True, **kwargs
+        )
+    except ImageNotFound:
+        raise  # The caller will pull the image and retry.
+    except BaseException:
+        # docker-py also inspects the new container before returning its handle.
+        # Either HTTP response can be lost after Docker has reserved the name.
+        if isinstance(name, str) and isinstance(labels, dict):
+            try:
+                replica = client.containers.get(name)
+                if replica.labels.get(LABEL_LAUNCH_ID) == launch_id:
+                    _remove_failed_launch(replica)
+            except NotFound:
+                pass
+            except Exception:
+                log.warning("failed to inspect container `%s`", name, exc_info=True)
+        raise
 
 
 class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
@@ -226,21 +259,14 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
             for container in req.containers:
                 # run(detach=True) returns the handle only after start succeeds.
                 # Register cleanup as soon as we own the container instead.
-                create = partial(
-                    client.containers.create,
-                    container.image,
-                    container.command,
-                    detach=True,
-                    **container.kwargs,
-                )
                 try:
-                    replica = create()
+                    replica = _create_replica(client, container)
                 except ImageNotFound:
                     # Preserve docker-py's pull-and-retry behavior.
                     client.images.pull(
                         container.image, platform=container.kwargs.get("platform")
                     )
-                    replica = create()
+                    replica = _create_replica(client, container)
                 rollback.callback(_remove_failed_launch, replica)
                 replica.start()
             rollback.pop_all()
