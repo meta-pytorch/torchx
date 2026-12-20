@@ -510,6 +510,54 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
         self.assertEqual(out.msg, "RUNNING")
         self.assertEqual(out.state, specs.AppState.RUNNING)
 
+    def test_describe_sacct_mixed_states(self) -> None:
+        scheduler = create_scheduler("test")
+        for first, second, expected, message in (
+            ("RUNNING", "COMPLETED", AppState.RUNNING, "RUNNING"),
+            ("PENDING", "COMPLETED", AppState.PENDING, "PENDING"),
+            ("RUNNING", "FAILED", AppState.RUNNING, "RUNNING"),
+            ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
+            ("FAILED", "CANCELLED+", AppState.FAILED, "FAILED"),
+            ("CANCELLED by 42", "COMPLETED", AppState.CANCELLED, "CANCELLED by 42"),
+            ("COMPLETING", "COMPLETED", AppState.UNKNOWN, "COMPLETING"),
+        ):
+            rows = [f"1853+0|trainer-0|{first}", f"1853+1|server-0|{second}"]
+            for order in (rows, rows[::-1]):
+                with self.subTest(rows=order):
+                    output = "\n".join(
+                        ["JobID|JobName|State", *order, "1853+0.batch|batch|RUNNING"]
+                    )
+                    with patch("subprocess.check_output", return_value=output):
+                        desc = scheduler._describe_sacct("1853")
+                    assert desc is not None
+                    self.assertEqual(desc.state, expected)
+                    self.assertEqual(desc.msg, message)
+
+    def test_describe_squeue_mixed_states(self) -> None:
+        scheduler = create_scheduler("test")
+        worker = {
+            "name": "worker-0",
+            "command": "/bin/echo",
+            "current_working_directory": "/tmp",
+            "job_state": ["RUNNING"],
+            "job_resources": {"nodes": "node0"},
+        }
+        pending = dict(worker, name="worker-1", job_state="PENDING", job_resources=None)
+        for jobs in ([worker, pending], [pending, worker]):
+            with (
+                self.subTest(jobs=jobs),
+                patch(
+                    "subprocess.check_output", return_value=json.dumps({"jobs": jobs})
+                ),
+            ):
+                desc = scheduler._describe_squeue("1853")
+                assert desc is not None
+                self.assertEqual(desc.state, AppState.RUNNING)
+                self.assertEqual(
+                    {r.id: r.state for r in desc.roles_statuses[0].replicas},
+                    {0: AppState.RUNNING, 1: AppState.PENDING},
+                )
+
     def test_describe_squeue(self) -> None:
         with (
             # pyrefly: ignore [bad-argument-type]

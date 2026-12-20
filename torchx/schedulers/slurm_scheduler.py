@@ -81,6 +81,20 @@ def appstate_from_slurm_state(slurm_state: str) -> AppState:
     return SLURM_STATES.get(slurm_state, AppState.UNKNOWN)
 
 
+def _aggregate_job_state(states: Iterable[AppState]) -> AppState:
+    # Runner.wait must keep polling until every component is terminal.
+    # Once all have finished, a failure takes precedence over cancellation.
+    priority = (
+        AppState.RUNNING,
+        AppState.PENDING,
+        AppState.UNKNOWN,
+        AppState.FAILED,
+        AppState.CANCELLED,
+        AppState.SUCCEEDED,
+    )
+    return min(states, key=priority.index, default=AppState.UNKNOWN)
+
+
 def get_appstate_from_job(job: dict[str, object]) -> AppState:
     # Prior to slurm-23.11, job_state was a string and not a list
     job_state = job.get("job_state", None)
@@ -621,8 +635,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
 
         roles = {}
         roles_statuses = {}
-        msg = ""
-        app_state = AppState.UNKNOWN
+        messages: dict[AppState, str] = {}
         for row in reader:
             # Handle both "+" (heterogeneous) and "." (regular) job ID formats
             job_id_full = row["JobID"]
@@ -645,7 +658,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             msg = row["State"]
             # Remove truncation indicator (CANCELLED+) and extract base state from verbose formats
             state = msg.split()[0].rstrip("+")
-            app_state = appstate_from_slurm_state(state)
+            replica_state = appstate_from_slurm_state(state)
+            messages.setdefault(replica_state, msg)
 
             role, _, replica_id = row["JobName"].rpartition("-")
             if not replica_id or not role:
@@ -658,16 +672,17 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             roles[role].num_replicas += 1
             roles_statuses[role].replicas.append(
                 ReplicaStatus(
-                    id=int(replica_id), role=role, state=app_state, hostname=""
+                    id=int(replica_id), role=role, state=replica_state, hostname=""
                 ),
             )
 
+        app_state = _aggregate_job_state(messages)
         return DescribeAppResponse(
             app_id=app_id,
             roles=list(roles.values()),
             roles_statuses=list(roles_statuses.values()),
             state=app_state,
-            msg=msg,
+            msg=messages.get(app_state, ""),
         )
 
     @staticmethod
@@ -753,7 +768,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
 
         roles: dict[str, Role] = {}
         roles_statuses: dict[str, RoleStatus] = {}
-        state = AppState.UNKNOWN
+        states: set[AppState] = set()
 
         for job in jobs:
             # job name is of the form "{role_name}-{replica_id}"
@@ -766,6 +781,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             entrypoint = job["command"]
             image = job["current_working_directory"]
             state = get_appstate_from_job(job)
+            states.add(state)
 
             job_resources = job["job_resources"]
 
@@ -815,7 +831,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             app_id=app_id,
             roles=list(roles.values()),
             roles_statuses=list(roles_statuses.values()),
-            state=state,
+            state=_aggregate_job_state(states),
         )
 
     def log_iter(
