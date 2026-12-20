@@ -10,8 +10,10 @@ import logging
 import os.path
 import re
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 import yaml
@@ -141,6 +143,14 @@ class Opts(StructuredOpts):
     """If true runs the container with elevated permissions. Equivalent to running with `docker run --privileged`."""
 
 
+def _remove_failed_launch(container: "Container") -> None:
+    try:
+        container.remove(force=True)
+    except Exception:
+        # Continue rolling back other replicas and preserve the launch error.
+        log.warning("failed to remove container `%s`", container.id, exc_info=True)
+
+
 class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
     """
     DockerScheduler is a TorchX scheduling interface to Docker.
@@ -190,6 +200,8 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
         super().__init__("docker", session_name)
 
     def schedule(self, dryrun_info: AppDryRunInfo[DockerJob, Opts]) -> str:
+        from docker.errors import ImageNotFound
+
         client = self._docker_client
 
         req = dryrun_info.request
@@ -210,13 +222,28 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
 
         ensure_network(self._docker_client)
 
-        for container in req.containers:
-            client.containers.run(
-                container.image,
-                container.command,
-                detach=True,
-                **container.kwargs,
-            )
+        with ExitStack() as rollback:
+            for container in req.containers:
+                # run(detach=True) returns the handle only after start succeeds.
+                # Register cleanup as soon as we own the container instead.
+                create = partial(
+                    client.containers.create,
+                    container.image,
+                    container.command,
+                    detach=True,
+                    **container.kwargs,
+                )
+                try:
+                    replica = create()
+                except ImageNotFound:
+                    # Preserve docker-py's pull-and-retry behavior.
+                    client.images.pull(
+                        container.image, platform=container.kwargs.get("platform")
+                    )
+                    replica = create()
+                rollback.callback(_remove_failed_launch, replica)
+                replica.start()
+            rollback.pop_all()
 
         return req.app_id
 

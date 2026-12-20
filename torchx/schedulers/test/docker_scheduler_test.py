@@ -12,8 +12,8 @@ from datetime import datetime, timedelta
 from typing import cast
 from unittest.mock import MagicMock, call, patch
 
-from docker.errors import APIError, DockerException
-from docker.models.containers import Container
+from docker.errors import APIError, DockerException, ImageNotFound
+from docker.models.containers import Container, ContainerCollection
 from docker.types import DeviceRequest, Mount
 
 import torchx
@@ -404,9 +404,11 @@ class DockerSchedulerTest(unittest.TestCase):
                 call("pytorch/torchx:latest", ["echo"], detach=True, name="c1"),
                 call("pytorch/torchx:latest", ["echo"], detach=True, name="c2"),
             ],
-            client.containers.run.call_args_list,
+            client.containers.create.call_args_list,
             msg="every container must be started detached with its dryrun kwargs",
         )
+        self.assertEqual(client.containers.create.return_value.start.call_count, 3)
+        client.containers.create.return_value.remove.assert_not_called()
 
     def test_schedule_pull_failure_falls_back_to_local_image(self) -> None:
         job = DockerJob(
@@ -430,7 +432,69 @@ class DockerSchedulerTest(unittest.TestCase):
         self.assertEqual(
             "app_id_1", app_id, msg="a failed pull must not abort scheduling"
         )
-        client.containers.run.assert_called_once()
+        client.containers.create.return_value.start.assert_called_once()
+
+    def test_schedule_rolls_back_only_this_submission(self) -> None:
+        job = DockerJob(
+            app_id="app_id_1",
+            containers=[
+                DockerContainer("trainer", ["train"], {"name": f"worker{i}"})
+                for i in range(4)
+            ],
+        )
+        for failure in ("create", "start", "cleanup"):
+            with self.subTest(failure=failure):
+                # Exercise docker-py's create/start boundary without a daemon.
+                client = MagicMock()
+                client.containers = ContainerCollection(client=client)
+                client.api._version = "1.45"
+                client.api.inspect_container.side_effect = lambda cid: {"Id": cid}
+                error = APIError("launch failed")
+                client.api.create_container.side_effect = [
+                    {"Id": "id0"},
+                    {"Id": "id1"},
+                    error if failure == "create" else {"Id": "id2"},
+                ]
+                client.api.start.side_effect = [None, None, error]
+                if failure == "cleanup":
+                    client.api.remove_container.side_effect = [
+                        None,
+                        APIError("remove failed"),
+                        None,
+                    ]
+                with (
+                    patch.object(DockerScheduler, "_docker_client", client),
+                    patch("torchx.schedulers.docker_scheduler.ensure_network"),
+                    self.assertRaises(APIError) as raised,
+                ):
+                    self.scheduler.schedule(AppDryRunInfo(job, repr))
+                self.assertIs(raised.exception, error)
+                ids = ["id1", "id0"] if failure == "create" else ["id2", "id1", "id0"]
+                self.assertEqual(
+                    client.api.remove_container.call_args_list,
+                    [call(cid, force=True) for cid in ids],
+                )
+
+    def test_schedule_retries_create_on_missing_image(self) -> None:
+        job = DockerJob("app_id_1", [DockerContainer("trainer", ["train"], {})])
+        client = MagicMock()
+        client.containers = ContainerCollection(client=client)
+        client.api._version = "1.45"
+        client.api.create_container.side_effect = [
+            ImageNotFound("missing"),
+            {"Id": "id0"},
+        ]
+        client.api.inspect_container.return_value = {"Id": "id0"}
+        with (
+            patch.object(DockerScheduler, "_docker_client", client),
+            patch("torchx.schedulers.docker_scheduler.ensure_network"),
+        ):
+            self.assertEqual(
+                self.scheduler.schedule(AppDryRunInfo(job, repr)), "app_id_1"
+            )
+        self.assertEqual(client.images.pull.call_count, 2)
+        client.api.start.assert_called_once_with("id0")
+        client.api.remove_container.assert_not_called()
 
     def test_has_docker_with_healthy_daemon(self) -> None:
         with patch("docker.from_env", return_value=MagicMock()):
