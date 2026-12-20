@@ -7,6 +7,7 @@
 
 
 import abc
+import io
 import json
 import multiprocessing as mp
 import os
@@ -38,6 +39,7 @@ from torchx.schedulers.local_scheduler import (
     create_scheduler,
     make_unique,
 )
+from torchx.schedulers.streams import Tee
 from torchx.specs.api import (
     AppDef,
     AppDryRunInfo,
@@ -286,6 +288,52 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
         self.assertEqual(AppState.FAILED, desc.state)
         self.assertTrue(os.path.exists(self.test_dir))
         self.assertEqual([], self.scheduler._tmp_log_dirs)
+
+    def test_submit_rolls_back_partial_launch(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="sleep", args=["60"]),
+                Role(
+                    "missing",
+                    image=self.test_dir,
+                    entrypoint=join(self.test_dir, "missing"),
+                ),
+            ],
+        )
+        tees: list[Tee] = []
+
+        def record_tee(out: io.FileIO, *sources: str) -> Tee:
+            tee = Tee(out, *sources)
+            self.addCleanup(tee.close)
+            tees.append(tee)
+            return tee
+
+        with (
+            patch.object(
+                _LocalAppDef,
+                "add_replica",
+                autospec=True,
+                side_effect=_LocalAppDef.add_replica,
+            ) as added,
+            patch("torchx.schedulers.local_scheduler.Tee", side_effect=record_tee),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                self.scheduler.submit(app, cfg={})
+
+        added.assert_called_once()
+        replica = added.call_args.args[2]
+        if replica.is_alive():
+            self.addCleanup(replica.proc.wait)
+            self.addCleanup(replica.terminate)
+        self.assertIsNotNone(replica.proc.returncode)
+        self.assertTrue(replica.stdout.closed)
+        self.assertTrue(replica.stderr.closed)
+        self.assertFalse(self.scheduler._apps)
+        self.assertEqual(len(tees), 2)
+        for tee in tees:
+            self.assertFalse(tee.thread.is_alive())
+            self.assertTrue(tee.out.closed)
 
     def test_submit_cleanup(self) -> None:
         test_file_name = f"{macros.app_id}_{macros.replica_id}"
