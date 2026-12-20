@@ -221,6 +221,10 @@ class LocalSchedulerTestUtil(abc.ABC):
 
 class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
     def setUp(self) -> None:
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(ENV_CUDA_VISIBLE_DEVICES, None)
         self.test_dir = tempfile.mkdtemp(prefix=f"{self.__class__.__name__}_")
         write_shell_script(self.test_dir, "touch.sh", ["touch $1"])
         write_shell_script(self.test_dir, "env.sh", ["env > $1"])
@@ -1181,6 +1185,32 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             self.dryrun(helper, self.role("worker", replicas=3, gpu=1)),
             {},
         )
+
+    @patch(LOCAL_SCHED_DEVICE_COUNT, return_value=8)
+    def test_auto_set_CUDA_VISIBLE_DEVICES_inherited_mask(self, _: MagicMock) -> None:
+        helper = Role("helper", image=self.test_dir, entrypoint="true", num_replicas=2)
+        workers = self.role("worker", replicas=2, gpu=1)
+        with patch.dict(os.environ, {ENV_CUDA_VISIBLE_DEVICES: "5,3"}):
+            self.assert_CUDA_VISIBLE_DEVICES(
+                self.dryrun(helper, workers), {"worker": ["5", "3"]}
+            )
+            self.assert_CUDA_VISIBLE_DEVICES(
+                self.dryrun(self.role("a", replicas=1, gpu=2), workers), {}
+            )
+
+        with patch.dict(os.environ, {ENV_CUDA_VISIBLE_DEVICES: "5,3,7,2"}):
+            self.assert_CUDA_VISIBLE_DEVICES(
+                self.dryrun(self.role("a", replicas=1, gpu=2), workers),
+                {"a": ["5,3"], "worker": ["7", "2"]},
+            )
+
+        # Leave an insufficient or non-ordinal mask intact for inheritance.
+        for mask in ("", "-1", "5", "5,-1,3", "5,8,3", "5,5", "GPU-abcd,GPU-def0"):
+            with (
+                self.subTest(mask=mask),
+                patch.dict(os.environ, {ENV_CUDA_VISIBLE_DEVICES: mask}),
+            ):
+                self.assert_CUDA_VISIBLE_DEVICES(self.dryrun(helper, workers), {})
 
     @patch(LOCAL_SCHED_DEVICE_COUNT, return_value=8)
     def test_auto_set_CUDA_VISIBLE_DEVICES_no_requested_gpus(

@@ -873,8 +873,10 @@ class LocalScheduler(Scheduler[Opts]):
         in the scheduler runcfg.
 
         .. note::
-            If the host's device count is less than the total number of requested GPUs,
-            then ``CUDA_VISIBLE_DEVICES`` is NOT set (even if ``auto_set_cuda_visible_devices=True``).
+            If the scheduler inherits a list of GPU ordinals in
+            ``CUDA_VISIBLE_DEVICES``, it assigns only those devices, in that order.
+            When there are too few devices, or the mask cannot be split safely
+            (for example, UUIDs), the scheduler leaves replica environments unchanged.
 
         .. note::
             This method either sets ``CUDA_VISIBLE_DEVICES`` on all gpu roles or doesn't
@@ -922,8 +924,18 @@ set the `auto_set_cuda_visible_devices = True` scheduler runopt
                 )
             return
 
-        device_count = self._cuda_device_count()
-        if total_requested_gpus > device_count:
+        devices = [str(i) for i in range(self._cuda_device_count())]
+        inherited = os.getenv(ENV_CUDA_VISIBLE_DEVICES)
+        if inherited is not None:
+            # Do not turn an empty mask or an invalid entry into access to
+            # other GPUs. Leave opaque identifiers (e.g. UUIDs) to CUDA.
+            mask = inherited.split(",")
+            if len(set(mask)) != len(mask) or not set(mask).issubset(devices):
+                log.warning("Cannot split inherited CUDA_VISIBLE_DEVICES=%r", inherited)
+                return
+            devices = mask
+
+        if total_requested_gpus > len(devices):
             log.warning(
                 """\n
 ======================================================================
@@ -934,7 +946,7 @@ number of requested GPUs: %s
 Reduce requested GPU resources or use a host with more GPUs
 ======================================================================
                 """,
-                device_count,
+                len(devices),
                 total_requested_gpus,
             )
             return
@@ -946,10 +958,10 @@ Reduce requested GPU resources or use a host with more GPUs
                 continue
 
             role_replicas = role_params[role.name]
-            for replica_id, replica in enumerate(role_replicas):
+            for replica in role_replicas:
                 end_idx = start_idx + role.resource.gpu
                 replica.env[ENV_CUDA_VISIBLE_DEVICES] = ",".join(
-                    list(str(idx) for idx in range(start_idx, end_idx))
+                    devices[start_idx:end_idx]
                 )
                 start_idx = end_idx
 
