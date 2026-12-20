@@ -301,6 +301,14 @@ class PopenProtocol(Protocol):
     def kill(self) -> None: ...
 
 
+def _close_log_on_rollback(stream: BinaryIO | Tee) -> None:
+    try:
+        stream.close()
+    except OSError:
+        # A delayed write error must not hide the launch error or strand workers.
+        log.warning("failed to close replica log during launch rollback", exc_info=True)
+
+
 @dataclass
 class _LocalReplica:
     """
@@ -319,7 +327,7 @@ class _LocalReplica:
 
     error_file: str
 
-    def terminate(self) -> None:
+    def terminate(self, *, rollback: bool = False) -> None:
         """
         terminates the underlying process for this replica
         closes stdout and stderr file handles
@@ -331,13 +339,13 @@ class _LocalReplica:
         except ProcessLookupError as e:
             log.debug("process %s already got terminated", self.proc.pid)
 
-        # close stdout and stderr log file handles
-        if self.stdout:
-            none_throws(self.stdout).close()
-        if self.stderr:
-            none_throws(self.stderr).close()
-        if self.combined:
-            none_throws(self.combined).close()
+        for stream in (self.stdout, self.stderr, self.combined):
+            if stream is None:
+                continue
+            if rollback:
+                _close_log_on_rollback(stream)
+            else:
+                stream.close()
 
     def is_alive(self) -> bool:
         return self.proc.poll() is None
@@ -380,7 +388,7 @@ class _LocalAppDef:
         self.last_updated = time.time()
         self.state = state
 
-    def kill(self) -> None:
+    def kill(self, *, rollback: bool = False) -> None:
         """
         terminates all procs associated with this app,
         and closes any resources (e.g. log file handles)
@@ -389,12 +397,15 @@ class _LocalAppDef:
         The termination consists of two stages:
         1. Send SIGTERM signal to the child processes and wait for them to terminate.
         2. If timeout passed and child processes are still alive, terminate them via SIGKILL.
+
+        During launch rollback, log close errors are warnings so all replicas
+        can be reaped before propagating the submission error.
         """
 
         # Stage #1: SIGTERM
         for replicas in self.role_replicas.values():
             for r in replicas:
-                r.terminate()
+                r.terminate(rollback=rollback)
 
         timeout = 10  # seconds
         end = time.monotonic() + timeout
@@ -419,7 +430,7 @@ class _LocalAppDef:
         for replicas in self.role_replicas.values():
             for r in replicas:
                 r.proc.wait()
-                r.terminate()
+                r.terminate(rollback=rollback)
 
     def _get_error_file(self) -> str | None:
         error_file = None
@@ -683,7 +694,9 @@ class LocalScheduler(Scheduler[Opts]):
             )
 
         os.makedirs(os.path.dirname(file), exist_ok=True)
-        return cleanup.enter_context(io.open(file, mode="wb", buffering=0))
+        stream = io.open(file, mode="wb", buffering=0)
+        cleanup.callback(_close_log_on_rollback, stream)
+        return stream
 
     def _popen(
         self,
@@ -760,7 +773,7 @@ class LocalScheduler(Scheduler[Opts]):
                 none_throws(replica_params.stdout),
                 none_throws(replica_params.stderr),
             )
-            cleanup.callback(combined_.close)
+            cleanup.callback(_close_log_on_rollback, combined_)
         return stdout_, stderr_, combined_
 
     def _get_replica_env(
@@ -823,7 +836,7 @@ class LocalScheduler(Scheduler[Opts]):
 
         # Until the app is registered, close() cannot find its running replicas.
         with ExitStack() as cleanup:
-            cleanup.callback(local_app.kill)
+            cleanup.callback(local_app.kill, rollback=True)
             for role_name in request.role_params.keys():
                 role_params = request.role_params[role_name]
                 role_log_dirs = request.role_log_dirs[role_name]

@@ -335,6 +335,40 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             self.assertFalse(tee.thread.is_alive())
             self.assertTrue(tee.out.closed)
 
+    def test_log_close_error_does_not_interrupt_launch_rollback(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="train", num_replicas=3)
+            ],
+        )
+        first, second = MagicMock(), MagicMock()
+        error = FileNotFoundError("missing executable")
+        close = Tee.close
+
+        def close_with_error(tee: Tee) -> None:
+            if not tee.out.closed:
+                close(tee)
+                raise OSError("delayed log write failure")
+
+        with (
+            patch.object(
+                self.scheduler, "run_local_job", side_effect=[first, second, error]
+            ),
+            patch("torchx.schedulers.local_scheduler.os.killpg"),
+            patch.object(Tee, "close", close_with_error),
+            self.assertLogs(
+                "torchx.schedulers.local_scheduler", level="WARNING"
+            ) as logs,
+            self.assertRaises(FileNotFoundError) as raised,
+        ):
+            self.scheduler.submit(app, cfg={})
+        self.assertIs(raised.exception, error)
+        self.assertEqual(len(logs.records), 3)
+        first.wait.assert_called()
+        second.wait.assert_called()
+        self.assertFalse(self.scheduler._apps)
+
     def test_submit_cleanup(self) -> None:
         test_file_name = f"{macros.app_id}_{macros.replica_id}"
         role = Role(
