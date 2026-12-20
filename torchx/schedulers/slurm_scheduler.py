@@ -95,13 +95,52 @@ def _aggregate_job_state(states: Iterable[AppState]) -> AppState:
     return min(states, key=priority.index, default=AppState.UNKNOWN)
 
 
+def _primary_state(value: object) -> AppState:
+    # Both commands report a string on older Slurm and a list on newer releases.
+    if isinstance(value, list):
+        value = value[0] if value else None
+    return appstate_from_slurm_state(str(value))
+
+
 def get_appstate_from_job(job: dict[str, object]) -> AppState:
-    # Prior to slurm-23.11, job_state was a string and not a list
-    job_state = job.get("job_state", None)
-    if isinstance(job_state, list):
-        return appstate_from_slurm_state(job_state[0])
-    else:
-        return appstate_from_slurm_state(str(job_state))
+    return _primary_state(job.get("job_state"))
+
+
+def _list_jobs(
+    jobs: Iterable[dict[str, Any]], *, accounting: bool
+) -> list[ListAppResponse]:
+    """List each heterogeneous job once, aggregating its reported components."""
+    apps: list[ListAppResponse] = []
+    groups: dict[tuple[str | None, int], ListAppResponse] = {}
+    for job in jobs:
+        job_id = job["job_id"]
+        if accounting:
+            leader = (job.get("het") or {}).get("job_id")
+            state = _primary_state(job["state"]["current"])
+            name = ""
+        else:
+            het = job.get("het_job_id")
+            leader = het["number"] if het and het["set"] else None
+            state = get_appstate_from_job(job)
+            name = job["name"]
+
+        if not leader or leader <= 0:
+            apps.append(ListAppResponse(app_id=str(job_id), state=state, name=name))
+            continue
+
+        # Components can arrive before their leader, or remain after it leaves
+        # the queue. Only the leader supplies the application's display name.
+        key = (job.get("cluster"), leader)
+        app = groups.get(key)
+        if app is None:
+            app = ListAppResponse(app_id=str(leader), state=state)
+            groups[key] = app
+            apps.append(app)
+        else:
+            app.state = _aggregate_job_state((app.state, state))
+        if job_id == leader:
+            app.name = name
+    return apps
 
 
 @functools.cache
@@ -889,23 +928,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             check=True,
         )
         output_json = json.loads(p.stdout.decode("utf-8"))
-        out = []
-        for job in output_json["jobs"]:
-            # `state.current` changed from str to a list of str in newer
-            # slurm versions; only the FIRST (primary) state is mapped —
-            # unlisted (or missing) states map to UNKNOWN
-            current = job["state"]["current"]
-            if isinstance(current, list):
-                state = str(current[0]) if current else ""
-            else:
-                state = str(current)
-            out.append(
-                ListAppResponse(
-                    app_id=str(job["job_id"]),
-                    state=appstate_from_slurm_state(state),
-                )
-            )
-        return out
+        return _list_jobs(output_json["jobs"], accounting=True)
 
     def _list_squeue(self) -> List[ListAppResponse]:
         # if sacct isn't configured on the cluster, fallback to squeue which
@@ -916,28 +939,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             check=True,
         )
         output_json = json.loads(p.stdout.decode("utf-8"))
-
-        out = []
-        for job in output_json["jobs"]:
-            job_id = job["job_id"]
-
-            het_job_id = job.get("het_job_id")
-            if (
-                het_job_id
-                and het_job_id["set"]
-                and het_job_id["number"] != job_id
-                and het_job_id["number"] > 0
-            ):
-                continue
-
-            out.append(
-                ListAppResponse(
-                    app_id=str(job["job_id"]),
-                    state=get_appstate_from_job(job),
-                    name=job["name"],
-                )
-            )
-        return out
+        return _list_jobs(output_json["jobs"], accounting=False)
 
 
 def create_scheduler(

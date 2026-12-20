@@ -676,6 +676,63 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
         )
 
     @patch("subprocess.run")
+    def test_list_squeue_component_states(self, run: MagicMock) -> None:
+        # Exercise the same four-component job as describe(), including a
+        # response where only a non-leader component remains in the queue.
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"]
+        jobs[0]["job_state"] = ["COMPLETED"]
+        scheduler = create_scheduler("test")
+        for rows, name in [
+            (jobs, "trainer-0"),
+            (jobs[::-1], "trainer-0"),
+            (jobs[1:], ""),
+        ]:
+            with self.subTest(order=[row["job_id"] for row in rows]):
+                run.return_value.stdout = json.dumps({"jobs": rows}).encode()
+                self.assertEqual(
+                    scheduler._list_squeue(),
+                    [ListAppResponse(app_id="204", state=AppState.RUNNING, name=name)],
+                )
+
+    @patch("subprocess.run")
+    def test_list_sacct_component_states(self, run: MagicMock) -> None:
+        scheduler = create_scheduler("test")
+        trainer = {
+            "job_id": 204,
+            "het": {"job_id": 204},
+            "state": {"current": "COMPLETED"},
+        }
+        helper = {
+            "job_id": 205,
+            "het": {"job_id": 204},
+            "state": {"current": ["OUT_OF_MEMORY"]},
+        }
+        for components in ([trainer, helper], [helper, trainer]):
+            with self.subTest(components=components):
+                rows = [
+                    *components,
+                    dict(trainer, cluster="other"),
+                    {
+                        "job_id": 206,
+                        "het": {"job_id": 0},
+                        "state": {"current": "PENDING"},
+                    },
+                ]
+                run.return_value.stdout = json.dumps({"jobs": rows}).encode()
+                self.assertEqual(
+                    scheduler.list(),
+                    [
+                        ListAppResponse(app_id="204", state=AppState.FAILED),
+                        ListAppResponse(app_id="204", state=AppState.SUCCEEDED),
+                        ListAppResponse(app_id="206", state=AppState.PENDING),
+                    ],
+                )
+
+    @patch("subprocess.run")
     def test_list_squeue(self, run: MagicMock) -> None:
         # First job is patched with a string-type job state
         run.return_value.stdout = b"""{
