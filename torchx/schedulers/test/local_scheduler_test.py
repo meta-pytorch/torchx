@@ -1112,6 +1112,23 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             gpu_count = self.scheduler._cuda_device_count()
             self.assertEqual(4, gpu_count)
 
+    def test_auto_set_skips_ambiguous_gpu_inventory(self) -> None:
+        helper = Role("helper", image=self.test_dir, entrypoint="true")
+        workers = self.role("worker", replicas=2, gpu=1)
+        for inventory in (
+            # MIG instances are listed under their parent GPU, not as
+            # independent GPU ordinals.
+            "GPU 0: NVIDIA H100\n  MIG 1c.3g.40gb Device 0: (UUID: MIG-abc)\n"
+            "  MIG 1c.3g.40gb Device 1: (UUID: MIG-def)\n",
+            "GPU 0: NVIDIA H100\nGPU 2: NVIDIA H100\n",
+            "GPU 0: NVIDIA H100\nUnable to determine the device handle\n",
+        ):
+            with (
+                self.subTest(inventory=inventory),
+                patch("subprocess.run", return_value=MagicMock(stdout=inventory)),
+            ):
+                self.assert_CUDA_VISIBLE_DEVICES(self.dryrun(helper, workers), {})
+
     def test_get_gpu_device_count_error(self) -> None:
         error = subprocess.CalledProcessError(
             returncode=2,

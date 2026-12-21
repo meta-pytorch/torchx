@@ -849,8 +849,21 @@ class LocalScheduler(Scheduler[Opts]):
                 gpu_cmd.split(), capture_output=True, text=True, check=True
             )
             log.debug("cmd `%s` returned: %s", gpu_cmd, result)
-            gpus_info = [gpu_info for gpu_info in result.stdout.split("\n") if gpu_info]
-            return len(gpus_info)
+            # The caller assigns 0..count-1. A MIG listing includes both
+            # the parent GPU and its instances, so counting lines would
+            # invent device ordinals.
+            count = 0
+            for line in result.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if not line.startswith(f"GPU {count}:"):
+                    log.warning(
+                        "Cannot infer consecutive GPU ordinals from %s", gpu_cmd
+                    )
+                    return 0
+                count += 1
+            return count
         except subprocess.CalledProcessError as e:
             log.exception("got exception while listing GPUs: %s", e.stderr)
             return 0
@@ -875,8 +888,9 @@ class LocalScheduler(Scheduler[Opts]):
         .. note::
             If the scheduler inherits a list of GPU ordinals in
             ``CUDA_VISIBLE_DEVICES``, it assigns only those devices, in that order.
-            When there are too few devices, or the mask cannot be split safely
-            (for example, UUIDs), the scheduler leaves replica environments unchanged.
+            The scheduler leaves replica environments unchanged if there are too
+            few devices, the inherited mask uses UUIDs, or ``nvidia-smi -L`` does
+            not list consecutive GPU ordinals starting at zero (e.g. MIG instances).
 
         .. note::
             This method either sets ``CUDA_VISIBLE_DEVICES`` on all gpu roles or doesn't
