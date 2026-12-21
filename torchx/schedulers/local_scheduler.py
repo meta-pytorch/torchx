@@ -335,9 +335,21 @@ class _LocalReplica:
         except ProcessLookupError as e:
             log.debug("process %s already got terminated", self.proc.pid)
 
+    def finish_rollback(self, deadline: float) -> None:
+        # A launcher can exit before its workers. Give the rest of its process
+        # group the same grace period, even if wait() already reaped the leader.
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                os.killpg(self.proc.pid, 0)
+                time.sleep(min(remaining, 0.05))
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The group has exited.
+
     def terminate(self, *, rollback: bool = False) -> None:
         """Signal any remaining group members and close the replica's logs."""
-        self.signal_terminate()
+        if not rollback:
+            self.signal_terminate()
         for stream in (self.stdout, self.stderr, self.combined):
             if stream is None:
                 continue
@@ -424,6 +436,8 @@ class _LocalAppDef:
         # Stage #2: SIGKILL
         for replicas in self.role_replicas.values():
             for r in replicas:
+                if rollback:
+                    r.finish_rollback(end)
                 if r.proc.poll() is None:
                     r.proc.kill()
 

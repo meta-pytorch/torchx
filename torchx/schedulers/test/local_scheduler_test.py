@@ -36,6 +36,7 @@ from torchx.schedulers.local_scheduler import (
     PopenRequest,
     _join_PATH,
     _LocalAppDef,
+    _LocalReplica,
     create_scheduler,
     make_unique,
 )
@@ -335,6 +336,36 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             self.assertFalse(tee.thread.is_alive())
             self.assertTrue(tee.out.closed)
 
+    def test_launch_rollback_stops_remaining_process_group(self) -> None:
+        # Launchers exit on SIGTERM but their workers ignore the signal.
+        app = _LocalAppDef("partial", self.test_dir)
+        for rank, pid in enumerate((123, 456)):
+            launcher = MagicMock(pid=pid)
+            launcher.poll.return_value = 0
+            launcher.wait.return_value = 0
+            app.add_replica(
+                "trainer",
+                _LocalReplica("trainer", rank, launcher, None, None, None, ""),
+            )
+
+        with (
+            patch("torchx.schedulers.local_scheduler.os.killpg") as killpg,
+            patch("torchx.schedulers.local_scheduler.time") as clock,
+        ):
+            clock.monotonic.return_value = 0.0
+
+            def advance(seconds: float) -> None:
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            app.kill(rollback=True)
+
+        for pid in (123, 456):
+            killpg.assert_any_call(pid, signal.SIGTERM)
+            killpg.assert_any_call(pid, signal.SIGKILL)
+        # All groups share one deadline.
+        self.assertAlmostEqual(clock.monotonic.return_value, 10.0)
+
     def test_launch_rollback_drains_shutdown_output(self) -> None:
         app = AppDef(
             name="partial",
@@ -349,7 +380,10 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
                 "run_local_job",
                 side_effect=[worker, FileNotFoundError()],
             ) as launch,
-            patch("torchx.schedulers.local_scheduler.os.killpg"),
+            patch(
+                "torchx.schedulers.local_scheduler.os.killpg",
+                side_effect=ProcessLookupError,
+            ),
         ):
 
             def shutdown(timeout: float | None = None) -> int:
@@ -388,7 +422,10 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             patch.object(
                 self.scheduler, "run_local_job", side_effect=[first, second, error]
             ),
-            patch("torchx.schedulers.local_scheduler.os.killpg"),
+            patch(
+                "torchx.schedulers.local_scheduler.os.killpg",
+                side_effect=ProcessLookupError,
+            ),
             patch.object(Tee, "close", close_with_error),
             self.assertLogs(
                 "torchx.schedulers.local_scheduler", level="WARNING"
