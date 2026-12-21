@@ -106,6 +106,13 @@ def get_appstate_from_job(job: dict[str, object]) -> AppState:
     return _primary_state(job.get("job_state"))
 
 
+def _squeue_het_job_id(job: dict[str, Any]) -> int | None:
+    het = job.get("het_job_id")
+    if isinstance(het, dict) and het.get("set"):
+        return het.get("number")
+    return None
+
+
 def _list_jobs(
     jobs: Iterable[dict[str, Any]], *, accounting: bool
 ) -> list[ListAppResponse]:
@@ -119,8 +126,7 @@ def _list_jobs(
             state = _primary_state(job["state"]["current"])
             name = ""
         else:
-            het = job.get("het_job_id")
-            leader = het["number"] if het and het["set"] else None
+            leader = _squeue_het_job_id(job)
             state = get_appstate_from_job(job)
             name = job["name"]
 
@@ -701,9 +707,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             messages.setdefault(replica_state, msg)
 
             role, _, replica_id = row["JobName"].rpartition("-")
-            if not replica_id or not role:
-                # name should always have at least 3 parts but sometimes sacct
-                # is slow to update
+            if not role or not replica_id.isdecimal():
+                # A renamed component still contributes its state above.
                 continue
             if role not in roles:
                 roles[role] = Role(name=role, num_replicas=0, image="")
@@ -812,9 +817,12 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         for job in jobs:
             # job name is of the form "{role_name}-{replica_id}"
             role_name, _, replica_id = job["name"].rpartition("-")
-            if not role_name or not replica_id.isdigit():
-                # not a torchx-launched job; skip it rather than fail the
-                # whole describe on `int(replica_id)`
+            if not role_name or not replica_id.isdecimal():
+                # Slurm allows renaming a component. Its group ID still
+                # identifies the app, even when we cannot recover a replica.
+                leader = _squeue_het_job_id(job)
+                if leader and str(leader) == app_id:
+                    states.add(get_appstate_from_job(job))
                 continue
 
             entrypoint = job["command"]

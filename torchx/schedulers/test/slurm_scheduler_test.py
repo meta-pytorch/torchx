@@ -558,6 +558,43 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
                     {0: AppState.RUNNING, 1: AppState.PENDING},
                 )
 
+    def test_describe_squeue_renamed_component(self) -> None:
+        scheduler = create_scheduler("test")
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"][:2]
+        jobs[0]["job_state"] = ["COMPLETED"]
+        jobs[1].update(name="renamed-worker", job_state=["RUNNING"])
+        for rows in (jobs, jobs[1:]):
+            with (
+                self.subTest(components=len(rows)),
+                patch(
+                    "subprocess.check_output", return_value=json.dumps({"jobs": rows})
+                ),
+            ):
+                desc = scheduler._describe_squeue("204")
+                assert desc is not None
+                self.assertEqual(desc.state, AppState.RUNNING)
+                self.assertEqual(
+                    [role.name for role in desc.roles],
+                    ["trainer"] if len(rows) == 2 else [],
+                )
+
+    def test_describe_sacct_renamed_component(self) -> None:
+        output = (
+            "JobID|JobName|State\n"
+            "204+0|trainer-0|COMPLETED\n"
+            "204+1|renamed-worker|OUT_OF_MEMORY\n"
+        )
+        with patch("subprocess.check_output", return_value=output):
+            desc = create_scheduler("test")._describe_sacct("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.FAILED)
+        self.assertEqual(desc.msg, "OUT_OF_MEMORY")
+        self.assertEqual([role.name for role in desc.roles], ["trainer"])
+
     def test_describe_squeue(self) -> None:
         with (
             # pyrefly: ignore [bad-argument-type]
