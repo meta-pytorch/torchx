@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import warnings
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from types import FrameType
@@ -300,6 +301,14 @@ class PopenProtocol(Protocol):
     def kill(self) -> None: ...
 
 
+def _close_log_on_rollback(stream: BinaryIO | Tee) -> None:
+    try:
+        stream.close()
+    except OSError:
+        # A delayed write error must not hide the launch error or strand workers.
+        log.warning("failed to close replica log during launch rollback", exc_info=True)
+
+
 @dataclass
 class _LocalReplica:
     """
@@ -318,25 +327,36 @@ class _LocalReplica:
 
     error_file: str
 
-    def terminate(self) -> None:
-        """
-        terminates the underlying process for this replica
-        closes stdout and stderr file handles
-        safe to call multiple times
-        """
+    def signal_terminate(self) -> None:
+        """Signal the process group without blocking on log forwarding."""
         # safe to call terminate on a process that already died
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)
         except ProcessLookupError as e:
             log.debug("process %s already got terminated", self.proc.pid)
 
-        # close stdout and stderr log file handles
-        if self.stdout:
-            none_throws(self.stdout).close()
-        if self.stderr:
-            none_throws(self.stderr).close()
-        if self.combined:
-            none_throws(self.combined).close()
+    def finish_rollback(self, deadline: float) -> None:
+        # A launcher can exit before its workers. Give the rest of its process
+        # group the same grace period, even if wait() already reaped the leader.
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                os.killpg(self.proc.pid, 0)
+                time.sleep(min(remaining, 0.05))
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The group has exited.
+
+    def terminate(self, *, rollback: bool = False) -> None:
+        """Signal any remaining group members and close the replica's logs."""
+        if not rollback:
+            self.signal_terminate()
+        for stream in (self.stdout, self.stderr, self.combined):
+            if stream is None:
+                continue
+            if rollback:
+                _close_log_on_rollback(stream)
+            else:
+                stream.close()
 
     def is_alive(self) -> bool:
         return self.proc.poll() is None
@@ -379,7 +399,7 @@ class _LocalAppDef:
         self.last_updated = time.time()
         self.state = state
 
-    def kill(self) -> None:
+    def kill(self, *, rollback: bool = False) -> None:
         """
         terminates all procs associated with this app,
         and closes any resources (e.g. log file handles)
@@ -388,12 +408,16 @@ class _LocalAppDef:
         The termination consists of two stages:
         1. Send SIGTERM signal to the child processes and wait for them to terminate.
         2. If timeout passed and child processes are still alive, terminate them via SIGKILL.
+
+        During launch rollback, log close errors are warnings so all replicas
+        can be reaped before propagating the submission error.
         """
 
-        # Stage #1: SIGTERM
+        # Stage #1: SIGTERM. A worker may log while waiting for peers to
+        # shut down. Keep Tee running until the replica has exited.
         for replicas in self.role_replicas.values():
             for r in replicas:
-                r.terminate()
+                r.signal_terminate()
 
         timeout = 10  # seconds
         end = time.monotonic() + timeout
@@ -412,13 +436,15 @@ class _LocalAppDef:
         # Stage #2: SIGKILL
         for replicas in self.role_replicas.values():
             for r in replicas:
+                if rollback:
+                    r.finish_rollback(end)
                 if r.proc.poll() is None:
                     r.proc.kill()
 
         for replicas in self.role_replicas.values():
             for r in replicas:
                 r.proc.wait()
-                r.terminate()
+                r.terminate(rollback=rollback)
 
     def _get_error_file(self) -> str | None:
         error_file = None
@@ -665,7 +691,7 @@ class LocalScheduler(Scheduler[Opts]):
             log.debug("no apps evicted, all %s apps are running", len(self._apps))
             return False
 
-    def _get_file_io(self, file: str | None) -> io.FileIO | None:
+    def _get_file_io(self, file: str | None, cleanup: ExitStack) -> io.FileIO | None:
         """
         Given a file name, opens the file for write and returns the IO.
         If no file name is given, then returns ``None``
@@ -682,7 +708,9 @@ class LocalScheduler(Scheduler[Opts]):
             )
 
         os.makedirs(os.path.dirname(file), exist_ok=True)
-        return io.open(file, mode="wb", buffering=0)
+        stream = io.open(file, mode="wb", buffering=0)
+        cleanup.callback(_close_log_on_rollback, stream)
+        return stream
 
     def _popen(
         self,
@@ -695,19 +723,23 @@ class LocalScheduler(Scheduler[Opts]):
         as file name ``str`` rather than a file-like obj.
         """
 
-        stdout_, stderr_, combined_ = self._get_replica_output_handles(replica_params)
-
         args_pfmt = pprint.pformat(asdict(replica_params), indent=2, width=80)
         log.debug("running `%s` (replica %s):\n %s", role_name, replica_id, args_pfmt)
         env = self._get_replica_env(replica_params)
 
-        proc = self.run_local_job(
-            args=replica_params.args,
-            env=env,
-            stdout=stdout_,
-            stderr=stderr_,
-            cwd=replica_params.cwd,
-        )
+        with ExitStack() as cleanup:
+            stdout_, stderr_, combined_ = self._get_replica_output_handles(
+                replica_params, cleanup
+            )
+            proc = self.run_local_job(
+                args=replica_params.args,
+                env=env,
+                stdout=stdout_,
+                stderr=stderr_,
+                cwd=replica_params.cwd,
+            )
+            # A successfully launched replica owns the streams and the Tee thread.
+            cleanup.pop_all()
         return _LocalReplica(
             role_name,
             replica_id,
@@ -738,22 +770,24 @@ class LocalScheduler(Scheduler[Opts]):
     def _get_replica_output_handles(
         self,
         replica_params: ReplicaParam,
+        cleanup: ExitStack,
     ) -> tuple[io.FileIO | None, io.FileIO | None, Tee | None]:
         """
         Returns the stdout, stderr, and combined outputs of the replica.
         If the combined output file is not specified, then the combined output is ``None``.
         """
 
-        stdout_ = self._get_file_io(replica_params.stdout)
-        stderr_ = self._get_file_io(replica_params.stderr)
+        stdout_ = self._get_file_io(replica_params.stdout, cleanup)
+        stderr_ = self._get_file_io(replica_params.stderr, cleanup)
         combined_: Tee | None = None
-        combined_file = self._get_file_io(replica_params.combined)
+        combined_file = self._get_file_io(replica_params.combined, cleanup)
         if combined_file:
             combined_ = Tee(
                 combined_file,
                 none_throws(replica_params.stdout),
                 none_throws(replica_params.stderr),
             )
+            cleanup.callback(_close_log_on_rollback, combined_)
         return stdout_, stderr_, combined_
 
     def _get_replica_env(
@@ -814,21 +848,25 @@ class LocalScheduler(Scheduler[Opts]):
         os.makedirs(app_log_dir)
         local_app = _LocalAppDef(app_id, app_log_dir, dryrun_info)
 
-        for role_name in request.role_params.keys():
-            role_params = request.role_params[role_name]
-            role_log_dirs = request.role_log_dirs[role_name]
-            for replica_id in range(len(role_params)):
-                replica_params = role_params[replica_id]
-                replica_log_dir = role_log_dirs[replica_id]
+        # Until the app is registered, close() cannot find its running replicas.
+        with ExitStack() as cleanup:
+            cleanup.callback(local_app.kill, rollback=True)
+            for role_name in request.role_params.keys():
+                role_params = request.role_params[role_name]
+                role_log_dirs = request.role_log_dirs[role_name]
+                for replica_id in range(len(role_params)):
+                    replica_params = role_params[replica_id]
+                    replica_log_dir = role_log_dirs[replica_id]
 
-                os.makedirs(replica_log_dir)
-                replica = self._popen(
-                    role_name,
-                    replica_id,
-                    replica_params,
-                )
-                local_app.add_replica(role_name, replica)
-        self._apps[app_id] = local_app
+                    os.makedirs(replica_log_dir)
+                    replica = self._popen(
+                        role_name,
+                        replica_id,
+                        replica_params,
+                    )
+                    local_app.add_replica(role_name, replica)
+            self._apps[app_id] = local_app
+            cleanup.pop_all()
         return app_id
 
     def _submit_dryrun(

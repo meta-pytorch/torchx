@@ -7,6 +7,7 @@
 
 
 import abc
+import io
 import json
 import multiprocessing as mp
 import os
@@ -35,9 +36,11 @@ from torchx.schedulers.local_scheduler import (
     PopenRequest,
     _join_PATH,
     _LocalAppDef,
+    _LocalReplica,
     create_scheduler,
     make_unique,
 )
+from torchx.schedulers.streams import Tee
 from torchx.specs.api import (
     AppDef,
     AppDryRunInfo,
@@ -286,6 +289,155 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
         self.assertEqual(AppState.FAILED, desc.state)
         self.assertTrue(os.path.exists(self.test_dir))
         self.assertEqual([], self.scheduler._tmp_log_dirs)
+
+    def test_submit_rolls_back_partial_launch(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="sleep", args=["60"]),
+                Role(
+                    "missing",
+                    image=self.test_dir,
+                    entrypoint=join(self.test_dir, "missing"),
+                ),
+            ],
+        )
+        tees: list[Tee] = []
+
+        def record_tee(out: io.FileIO, *sources: str) -> Tee:
+            tee = Tee(out, *sources)
+            self.addCleanup(tee.close)
+            tees.append(tee)
+            return tee
+
+        with (
+            patch.object(
+                _LocalAppDef,
+                "add_replica",
+                autospec=True,
+                side_effect=_LocalAppDef.add_replica,
+            ) as added,
+            patch("torchx.schedulers.local_scheduler.Tee", side_effect=record_tee),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                self.scheduler.submit(app, cfg={})
+
+        added.assert_called_once()
+        replica = added.call_args.args[2]
+        if replica.is_alive():
+            self.addCleanup(replica.proc.wait)
+            self.addCleanup(replica.terminate)
+        self.assertIsNotNone(replica.proc.returncode)
+        self.assertTrue(replica.stdout.closed)
+        self.assertTrue(replica.stderr.closed)
+        self.assertFalse(self.scheduler._apps)
+        self.assertEqual(len(tees), 2)
+        for tee in tees:
+            self.assertFalse(tee.thread.is_alive())
+            self.assertTrue(tee.out.closed)
+
+    def test_launch_rollback_stops_remaining_process_group(self) -> None:
+        # Launchers exit on SIGTERM but their workers ignore the signal.
+        app = _LocalAppDef("partial", self.test_dir)
+        for rank, pid in enumerate((123, 456)):
+            launcher = MagicMock(pid=pid)
+            launcher.poll.return_value = 0
+            launcher.wait.return_value = 0
+            app.add_replica(
+                "trainer",
+                _LocalReplica("trainer", rank, launcher, None, None, None, ""),
+            )
+
+        with (
+            patch("torchx.schedulers.local_scheduler.os.killpg") as killpg,
+            patch("torchx.schedulers.local_scheduler.time") as clock,
+        ):
+            clock.monotonic.return_value = 0.0
+
+            def advance(seconds: float) -> None:
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            app.kill(rollback=True)
+
+        for pid in (123, 456):
+            killpg.assert_any_call(pid, signal.SIGTERM)
+            killpg.assert_any_call(pid, signal.SIGKILL)
+        # All groups share one deadline.
+        self.assertAlmostEqual(clock.monotonic.return_value, 10.0)
+
+    def test_launch_rollback_drains_shutdown_output(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="train", num_replicas=2)
+            ],
+        )
+        worker = MagicMock()
+        with (
+            patch.object(
+                self.scheduler,
+                "run_local_job",
+                side_effect=[worker, FileNotFoundError()],
+            ) as launch,
+            patch(
+                "torchx.schedulers.local_scheduler.os.killpg",
+                side_effect=ProcessLookupError,
+            ),
+        ):
+
+            def shutdown(timeout: float | None = None) -> int:
+                # A worker can write diagnostics after SIGTERM, before it exits.
+                if timeout is not None:
+                    stdout = launch.call_args_list[0].kwargs["stdout"]
+                    with open(stdout.name, "ab") as out:
+                        out.write(b"worker shutting down\n")
+                return 0
+
+            worker.wait.side_effect = shutdown
+            with self.assertRaises(FileNotFoundError):
+                self.scheduler.submit(app, cfg={})
+
+        stdout = launch.call_args_list[0].kwargs["stdout"]
+        with open(join(os.path.dirname(stdout.name), "combined.log"), "rb") as log:
+            self.assertEqual(log.read(), b"worker shutting down\n")
+
+    def test_log_close_error_does_not_interrupt_launch_rollback(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="train", num_replicas=3)
+            ],
+        )
+        first, second = MagicMock(), MagicMock()
+        error = FileNotFoundError("missing executable")
+        close = Tee.close
+
+        def close_with_error(tee: Tee) -> None:
+            if not tee.out.closed:
+                close(tee)
+                raise OSError("delayed log write failure")
+
+        with (
+            patch.object(
+                self.scheduler, "run_local_job", side_effect=[first, second, error]
+            ),
+            patch(
+                "torchx.schedulers.local_scheduler.os.killpg",
+                side_effect=ProcessLookupError,
+            ),
+            patch.object(Tee, "close", close_with_error),
+            self.assertLogs(
+                "torchx.schedulers.local_scheduler", level="WARNING"
+            ) as logs,
+            self.assertRaises(FileNotFoundError) as raised,
+        ):
+            self.scheduler.submit(app, cfg={})
+        self.assertIs(raised.exception, error)
+        self.assertEqual(len(logs.records), 3)
+        first.wait.assert_called()
+        second.wait.assert_called()
+        self.assertFalse(self.scheduler._apps)
 
     def test_submit_cleanup(self) -> None:
         test_file_name = f"{macros.app_id}_{macros.replica_id}"
