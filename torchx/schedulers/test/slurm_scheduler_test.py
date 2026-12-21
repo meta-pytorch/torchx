@@ -416,6 +416,54 @@ fi
             ],
         )
 
+    @patch.dict(os.environ, SLURM_CLUSTERS="west")
+    @patch("subprocess.run")
+    @patch("subprocess.check_output")
+    def test_accounting_uses_selected_cluster(
+        self, check_output: MagicMock, run: MagicMock
+    ) -> None:
+        scheduler = create_scheduler("test")
+        check_output.side_effect = [
+            '{"jobs":[]}',
+            "JobID|JobName|State\n204|trainer-0|FAILED\n",
+        ]
+        scheduler.describe("204")
+        self.assertIn("--clusters=west", check_output.call_args.args[0])
+        run.return_value.stdout = b'{"jobs":[]}'
+        scheduler.list()
+        self.assertIn("--clusters=west", run.call_args.args[0])
+
+    @patch.dict(os.environ, SLURM_CLUSTERS="east,west")
+    @patch("subprocess.run")
+    @patch("subprocess.check_output")
+    def test_single_job_requires_one_cluster(
+        self, check_output: MagicMock, run: MagicMock
+    ) -> None:
+        scheduler = create_scheduler("test")
+        check_output.return_value = json.dumps(
+            {
+                "jobs": [
+                    {
+                        "name": "trainer-0",
+                        "command": "train",
+                        "current_working_directory": "/tmp",
+                        "job_state": "PENDING",
+                    }
+                ]
+            }
+        )
+        for app_id in ("204", "204;ALL", "204;-1", "204;east,west"):
+            with (
+                self.subTest(app_id=app_id),
+                self.assertRaisesRegex(ValueError, "cluster"),
+            ):
+                scheduler.cancel(app_id)
+        self.assertFalse(check_output.called)
+        run.assert_not_called()
+
+        scheduler.cancel("204;west")
+        run.assert_called_once_with(["scancel", "--clusters=west", "204"], check=True)
+
     @patch.dict(os.environ, SLURM_CLUSTERS="west,east")
     @patch("subprocess.run")
     def test_list_per_cluster_documents(self, run: MagicMock) -> None:

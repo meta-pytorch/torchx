@@ -114,8 +114,13 @@ def _squeue_het_job_id(job: dict[str, Any]) -> int | None:
 
 
 def _slurm_target(app_id: str) -> tuple[str, list[str]]:
-    """Split the ID and optional cluster returned by sbatch --parsable."""
+    """Resolve a job to a single cluster for queue, accounting and cancellation."""
     job_id, _, cluster = app_id.partition(";")
+    cluster = cluster or os.environ.get("SLURM_CLUSTERS", "")
+    # A bare ID can refer to unrelated jobs on different clusters. Never
+    # send scancel to a cluster list based on a single job's status.
+    if "," in cluster or cluster.lower() in ("all", "-1"):
+        raise ValueError("Specify a single Slurm cluster as 'job_id;cluster'")
     return job_id, [f"--clusters={cluster}"] if cluster else []
 
 
@@ -463,6 +468,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
     When Slurm returns a cluster name, the handle includes it. Quote such
     handles at the shell, for example ``torchx status 'slurm://user/204;west'``.
     Multi-cluster listings retain the cluster name to distinguish equal job IDs.
+    When SLURM_CLUSTERS selects multiple clusters, use a qualified handle
+    for each job. A bare ID can match unrelated jobs on different clusters.
 
     Some of the config options passed to it are added as SBATCH arguments to each
     replica. See https://slurm.schedmd.com/sbatch.html#SECTION_OPTIONS for info
@@ -819,7 +826,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # due to API format changes across versions (20.02, 23.02, 24.05, 24.11+).
 
         allocation_id, cluster_args = _slurm_target(app_id)
-        if cluster_args or os.environ.get("SLURM_CLUSTERS"):
+        if cluster_args:
             # Slurm otherwise prints CLUSTER: <name> before the JSON.
             cluster_args.append("--noheader")
         output = subprocess.check_output(
@@ -959,8 +966,12 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # By default sacct only returns accounting information of jobs launched on the current day
         # To return all jobs launched, set starttime to one second past unix epoch time
         # Starttime will be modified when listing jobs by timeframe is supported
+        cmd = ["sacct", "--json", "-S1970-01-01-00:00:01"]
+        # Unlike squeue, sacct needs the cluster selection on the command line.
+        if clusters := os.environ.get("SLURM_CLUSTERS"):
+            cmd.append(f"--clusters={clusters}")
         p = subprocess.run(
-            ["sacct", "--json", "-S1970-01-01-00:00:01"],
+            cmd,
             stdout=subprocess.PIPE,
             check=True,
         )
