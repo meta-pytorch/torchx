@@ -14,7 +14,7 @@ import unittest
 from contextlib import contextmanager
 from importlib import resources
 from typing import Generator
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import torchx
 from torchx import specs
@@ -415,14 +415,20 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
 """.strip()
 
         scheduler = create_scheduler("foo")
-        out = scheduler.describe(app_id="1853")
+        with patch.dict(os.environ, SACCT_FORMAT="JobID,User"):
+            out = scheduler.describe(app_id="1853")
+            self.assertEqual(os.environ["SACCT_FORMAT"], "JobID,User")
 
         self.assertEqual(check_output.call_count, 1)
+        self.assertEqual(
+            check_output.call_args.kwargs["env"]["SACCT_FORMAT"], "JobID,State,JobName"
+        )
         self.assertEqual(
             check_output.call_args,
             call(
                 ["sacct", "--parsable2", "-j", "1853"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )
@@ -463,6 +469,7 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
             call(
                 ["sacct", "--parsable2", "-j", "1902"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )
@@ -501,6 +508,7 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
             call(
                 ["sacct", "--parsable2", "-j", "54"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )

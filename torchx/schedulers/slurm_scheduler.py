@@ -663,6 +663,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             output = subprocess.check_output(
                 ["sacct", "--parsable2", "-j", app_id],
                 stderr=PIPE,
+                # A user's report format can omit fields needed to group components.
+                env={**os.environ, "SACCT_FORMAT": "JobID,State,JobName"},
                 encoding="utf-8",
             ).split("\n")
         except CalledProcessError as e:
