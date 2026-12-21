@@ -100,7 +100,9 @@ and adding or overriding specified ones.
 
 import json
 import logging
+import math
 import re
+import time
 import warnings
 from dataclasses import dataclass
 from datetime import datetime
@@ -1033,11 +1035,15 @@ class KubernetesScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
             "namespace": namespace,
             "timestamps": True,
         }
-        if since is not None:
-            args["since_seconds"] = (datetime.now() - since).total_seconds()
 
         for container in pod.spec.containers:
             args["container"] = container.name
+            if since is not None:
+                # Kubernetes requires positive whole seconds relative to each
+                # request. Round up to avoid dropping logs at the boundary.
+                args["since_seconds"] = max(
+                    1, math.ceil(time.time() - since.timestamp())
+                )
 
             if should_tail:
                 w = watch.Watch()
