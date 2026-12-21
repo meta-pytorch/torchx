@@ -9,7 +9,7 @@ import base64
 import importlib
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -1323,7 +1323,8 @@ spec:
         )
         call = read_namespaced_pod_log.call_args
         args, kwargs = call
-        self.assertGreaterEqual(kwargs["since_seconds"], 0)
+        self.assertIsInstance(kwargs["since_seconds"], int)
+        self.assertGreaterEqual(kwargs["since_seconds"], 1)
         del kwargs["since_seconds"]
         self.assertEqual(
             kwargs,
@@ -1334,6 +1335,24 @@ spec:
                 "timestamps": True,
             },
         )
+
+    @patch("kubernetes.client.CoreV1Api")
+    @patch("torchx.schedulers.kubernetes_scheduler.time")
+    def test_log_iter_since_per_container(
+        self, clock: MagicMock, core_api: MagicMock
+    ) -> None:
+        api = core_api.return_value
+        pod = api.read_namespaced_pod.return_value
+        pod.spec.containers = [MagicMock() for _ in range(3)]
+        api.read_namespaced_pod_log.return_value = "line\n"
+        since = datetime.fromtimestamp(100, tz=timezone.utc)
+        clock.time.side_effect = [100.0, 101.25, 104.0]
+
+        scheduler = create_scheduler("test")
+        list(scheduler.log_iter("ns:job", "trainer", since=since))
+
+        calls = api.read_namespaced_pod_log.call_args_list
+        self.assertEqual([c.kwargs["since_seconds"] for c in calls], [1, 2, 4])
 
     @patch("kubernetes.client.CoreV1Api.read_namespaced_pod")
     @patch("kubernetes.watch.Watch.stream")
@@ -1366,6 +1385,7 @@ spec:
                 "line3\n",
             ],
         )
+        self.assertNotIn("since_seconds", watch_stream.call_args.kwargs)
 
     def test_push_patches(self) -> None:
         # Configure mock to return proper response for schedule() call
