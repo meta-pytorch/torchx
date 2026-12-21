@@ -113,12 +113,24 @@ def _squeue_het_job_id(job: dict[str, Any]) -> int | None:
     return None
 
 
+def _slurm_target(app_id: str) -> tuple[str, list[str]]:
+    """Split the ID and optional cluster returned by sbatch --parsable."""
+    job_id, _, cluster = app_id.partition(";")
+    return job_id, [f"--clusters={cluster}"] if cluster else []
+
+
 def _list_jobs(
-    jobs: Iterable[dict[str, Any]], *, accounting: bool
+    jobs: list[dict[str, Any]], *, accounting: bool
 ) -> list[ListAppResponse]:
     """List each heterogeneous job once, aggregating its reported components."""
     apps: list[ListAppResponse] = []
-    groups: dict[tuple[str | None, int], ListAppResponse] = {}
+    groups: dict[str, ListAppResponse] = {}
+    # Local allocation numbers are not unique across clusters. Preserve bare
+    # IDs for a default single-cluster listing, including sites without slurmdbd.
+    qualify = (
+        bool(os.environ.get("SLURM_CLUSTERS"))
+        or len({job.get("cluster") for job in jobs}) > 1
+    )
     for job in jobs:
         job_id = job["job_id"]
         if accounting:
@@ -130,17 +142,19 @@ def _list_jobs(
             state = get_appstate_from_job(job)
             name = job["name"]
 
+        app_id = str(leader if leader and leader > 0 else job_id)
+        if qualify and (cluster := job.get("cluster")):
+            app_id = f"{app_id};{cluster}"
         if not leader or leader <= 0:
-            apps.append(ListAppResponse(app_id=str(job_id), state=state, name=name))
+            apps.append(ListAppResponse(app_id=app_id, state=state, name=name))
             continue
 
         # Components can arrive before their leader, or remain after it leaves
         # the queue. Only the leader supplies the application's display name.
-        key = (job.get("cluster"), leader)
-        app = groups.get(key)
+        app = groups.get(app_id)
         if app is None:
-            app = ListAppResponse(app_id=str(leader), state=state)
-            groups[key] = app
+            app = ListAppResponse(app_id=app_id, state=state)
+            groups[app_id] = app
             apps.append(app)
         else:
             app.state = _aggregate_job_state((app.state, state))
@@ -446,6 +460,10 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
     different directory than where the job was created the logs won't be able to
     be found.
 
+    When Slurm returns a cluster name, the handle includes it. Quote such
+    handles at the shell, for example ``torchx status 'slurm://user/204;west'``.
+    Multi-cluster listings retain the cluster name to distinguish equal job IDs.
+
     Some of the config options passed to it are added as SBATCH arguments to each
     replica. See https://slurm.schedmd.com/sbatch.html#SECTION_OPTIONS for info
     on the arguments.
@@ -636,7 +654,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         pass
 
     def _cancel_existing(self, app_id: str) -> None:
-        subprocess.run(["scancel", app_id], check=True)
+        job_id, cluster_args = _slurm_target(app_id)
+        subprocess.run(["scancel", *cluster_args, job_id], check=True)
 
     def describe(self, app_id: str) -> DescribeAppResponse | None:
         # Once a job leaves the controller, squeue can return no rows or
@@ -655,9 +674,10 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
     def _describe_sacct(self, app_id: str) -> DescribeAppResponse | None:
         # NOTE: Handles multiple job ID formats due to SLURM version differences.
         # Different clusters use heterogeneous (+) vs regular (.) job ID formats.
+        allocation_id, cluster_args = _slurm_target(app_id)
         try:
             output = subprocess.check_output(
-                ["sacct", "--parsable2", "-j", app_id],
+                ["sacct", "--parsable2", *cluster_args, "-j", allocation_id],
                 stderr=PIPE,
                 # A user's report format can omit fields needed to group components.
                 env={**os.environ, "SACCT_FORMAT": "JobID,State,JobName"},
@@ -691,7 +711,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
                 job_id, *parts = job_id_full.split(".")
                 is_subjob = len(parts) > 0
 
-            if job_id != app_id:
+            if job_id != allocation_id:
                 continue
 
             if is_subjob:
@@ -798,8 +818,12 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # NOTE: This method contains multiple compatibility checks for different SLURM versions
         # due to API format changes across versions (20.02, 23.02, 24.05, 24.11+).
 
+        allocation_id, cluster_args = _slurm_target(app_id)
+        if cluster_args or os.environ.get("SLURM_CLUSTERS"):
+            # Slurm otherwise prints CLUSTER: <name> before the JSON.
+            cluster_args.append("--noheader")
         output = subprocess.check_output(
-            ["squeue", "--json", "-j", app_id],
+            ["squeue", "--json", *cluster_args, "-j", allocation_id],
             # The default filter may show only a successful component still
             # in its epilog, hiding a failed sibling that has already exited.
             env={**os.environ, "SQUEUE_STATES": "all"},
@@ -822,7 +846,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
                 # Slurm allows renaming a component. Its group ID still
                 # identifies the app, even when we cannot recover a replica.
                 leader = _squeue_het_job_id(job)
-                if leader and str(leader) == app_id:
+                if leader and str(leader) == allocation_id:
                     states.add(get_appstate_from_job(job))
                 continue
 
@@ -910,7 +934,10 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
                 " These will be ignored and all log lines will be returned"
             )
 
-        log_file = f"slurm-{app_id}-{role_name}-{k}.{extension}"
+        # srun expands SLURM_JOB_ID in the filename, but the job directory
+        # and the status check in LogIterator use the complete handle.
+        job_id, _ = _slurm_target(app_id)
+        log_file = f"slurm-{job_id}-{role_name}-{k}.{extension}"
         job_dirs = _get_job_dirs()
         if app_id in job_dirs:
             log_file = os.path.join(job_dirs[app_id], log_file)
@@ -944,12 +971,22 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # if sacct isn't configured on the cluster, fallback to squeue which
         # only has currently running jobs
         p = subprocess.run(
-            ["squeue", "--json"],
+            ["squeue", "--json", "--noheader"],
             stdout=subprocess.PIPE,
             check=True,
         )
-        output_json = json.loads(p.stdout.decode("utf-8"))
-        return _list_jobs(output_json["jobs"], accounting=False)
+        # With multiple clusters, squeue prints one JSON document per cluster.
+        output = p.stdout.decode("utf-8")
+        jobs = []
+        decoder = json.JSONDecoder()
+        pos = 0
+        while pos < len(output):
+            if output[pos].isspace():
+                pos += 1
+                continue
+            document, pos = decoder.raw_decode(output, pos)
+            jobs.extend(document["jobs"])
+        return _list_jobs(jobs, accounting=False)
 
 
 def create_scheduler(

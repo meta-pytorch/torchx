@@ -398,6 +398,75 @@ fi
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args, call(["scancel", "1234"], check=True))
 
+    @patch("subprocess.check_output")
+    def test_qualified_accounting(self, check_output: MagicMock) -> None:
+        check_output.side_effect = [
+            '{"jobs":[]}',
+            "JobID|JobName|State\n204+0|trainer-0|FAILED\n204+1|helper-0|COMPLETED\n",
+        ]
+        result = create_scheduler("test").describe("204;west")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.app_id, "204;west")
+        self.assertEqual(result.state, AppState.FAILED)
+        self.assertEqual(
+            [c.args[0] for c in check_output.call_args_list],
+            [
+                ["squeue", "--json", "--clusters=west", "--noheader", "-j", "204"],
+                ["sacct", "--parsable2", "--clusters=west", "-j", "204"],
+            ],
+        )
+
+    @patch.dict(os.environ, SLURM_CLUSTERS="west,east")
+    @patch("subprocess.run")
+    def test_list_per_cluster_documents(self, run: MagicMock) -> None:
+        # With -M, squeue emits a separate JSON document for each cluster.
+        job = {"job_id": 204, "name": "trainer-0", "job_state": "PENDING"}
+        run.return_value.stdout = "\n".join(
+            json.dumps({"jobs": [dict(job, cluster=name)]}, indent=2)
+            for name in ("west", "east")
+        ).encode()
+        apps = create_scheduler("test")._list_squeue()
+        self.assertIn("--noheader", run.call_args.args[0])
+        self.assertEqual([app.app_id for app in apps], ["204;west", "204;east"])
+
+    @patch("subprocess.run")
+    def test_list_and_cancel_across_clusters(self, run: MagicMock) -> None:
+        scheduler = create_scheduler("test")
+        jobs = [
+            {
+                "cluster": cluster,
+                "job_id": 204,
+                "name": "trainer-0",
+                "het_job_id": {"set": True, "number": 204},
+                "job_state": ["RUNNING"],
+            }
+            for cluster in ("east", "west")
+        ]
+        run.return_value.stdout = json.dumps({"jobs": jobs}).encode()
+        apps = scheduler._list_squeue()
+        self.assertEqual([a.app_id for a in apps], ["204;east", "204;west"])
+        with patch(DESCRIBE_SQUEUE, return_value=DescribeAppResponse()):
+            scheduler.cancel(apps[1].app_id)
+        run.assert_called_with(["scancel", "--clusters=west", "204"], check=True)
+
+    def test_qualified_log_paths(self) -> None:
+        scheduler = create_scheduler("test")
+        with tmp_cwd():
+            for cluster in ("east", "west"):
+                os.mkdir(cluster)
+                _save_job_dir(f"204;{cluster}", cluster)
+                with open(f"{cluster}/slurm-204-trainer-0.out", "w") as f:
+                    f.write(cluster + "\n")
+            for cluster in ("east", "west"):
+                with (
+                    patch(DESCRIBE_SQUEUE, return_value=None),
+                    patch(DESCRIBE_SACCT, return_value=None),
+                ):
+                    logs = scheduler.log_iter(
+                        f"204;{cluster}", "trainer", streams=Stream.STDOUT
+                    )
+                    self.assertEqual(list(logs), [cluster + "\n"])
+
     @patch(DESCRIBE_SQUEUE, side_effect=CALLED_PROCESS_ERROR)
     @patch("subprocess.check_output")
     def test_describe_sacct_completed(
@@ -614,20 +683,23 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
         )["jobs"][:2]
         jobs[0]["job_state"] = ["COMPLETED"]
         jobs[1].update(name="renamed-worker", job_state=["RUNNING"])
-        for rows in (jobs, jobs[1:]):
-            with (
-                self.subTest(components=len(rows)),
-                patch(
-                    "subprocess.check_output", return_value=json.dumps({"jobs": rows})
-                ),
-            ):
-                desc = scheduler._describe_squeue("204")
-                assert desc is not None
-                self.assertEqual(desc.state, AppState.RUNNING)
-                self.assertEqual(
-                    [role.name for role in desc.roles],
-                    ["trainer"] if len(rows) == 2 else [],
-                )
+        for app_id in ("204", "204;west"):
+            for rows in (jobs, jobs[1:]):
+                with (
+                    self.subTest(app_id=app_id, components=len(rows)),
+                    patch(
+                        "subprocess.check_output",
+                        return_value=json.dumps({"jobs": rows}),
+                    ),
+                ):
+                    desc = scheduler._describe_squeue(app_id)
+                    assert desc is not None
+                    self.assertEqual(desc.app_id, app_id)
+                    self.assertEqual(desc.state, AppState.RUNNING)
+                    self.assertEqual(
+                        [role.name for role in desc.roles],
+                        ["trainer"] if len(rows) == 2 else [],
+                    )
 
     def test_describe_sacct_renamed_component(self) -> None:
         output = (
@@ -811,7 +883,7 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
                     scheduler.list(),
                     [
                         ListAppResponse(app_id="204", state=AppState.FAILED),
-                        ListAppResponse(app_id="204", state=AppState.SUCCEEDED),
+                        ListAppResponse(app_id="204;other", state=AppState.SUCCEEDED),
                         ListAppResponse(app_id="206", state=AppState.PENDING),
                     ],
                 )
