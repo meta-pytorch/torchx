@@ -566,6 +566,45 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
                     {0: AppState.RUNNING, 1: AppState.PENDING},
                 )
 
+    def test_describe_squeue_finished_component(self) -> None:
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"][:2]
+        jobs[0]["job_state"] = ["COMPLETED", "COMPLETING"]
+        jobs[1]["job_state"] = ["OUT_OF_MEMORY"]
+
+        def squeue(
+            *args: object, env: dict[str, str] | None = None, **kwargs: object
+        ) -> str:
+            # The default queue still shows the job in its epilog, but
+            # filters out the failed replica once its cleanup has finished.
+            rows = jobs if env and env.get("SQUEUE_STATES") == "all" else jobs[:1]
+            return json.dumps({"jobs": rows})
+
+        with patch("subprocess.check_output", side_effect=squeue):
+            desc = create_scheduler("test").describe("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.FAILED)
+
+    def test_describe_squeue_cancelled_before_allocation(self) -> None:
+        job = {
+            "name": "trainer-0",
+            "command": "/bin/echo",
+            "current_working_directory": "/tmp",
+            "job_state": ["CANCELLED"],
+            "job_resources": None,
+            "nodes": "",
+        }
+        with patch("subprocess.check_output", return_value=json.dumps({"jobs": [job]})):
+            desc = create_scheduler("test").describe("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.CANCELLED)
+        replica = desc.roles_statuses[0].replicas[0]
+        self.assertEqual(replica.state, AppState.CANCELLED)
+        self.assertEqual(replica.hostname, "")
+
     def test_describe_squeue_renamed_component(self) -> None:
         scheduler = create_scheduler("test")
         jobs = json.loads(

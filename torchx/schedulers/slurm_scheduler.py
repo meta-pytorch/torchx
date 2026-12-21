@@ -639,12 +639,8 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         subprocess.run(["scancel", app_id], check=True)
 
     def describe(self, app_id: str) -> DescribeAppResponse | None:
-        # NOTE: depending on the version of slurm, querying for job info
-        #  with `squeue` for finished (or non-existent) jobs either:
-        #   1. errors out with 'slurm_load_jobs error: Invalid job id specified'
-        #   2. -- or -- squeue returns an empty jobs list
-        #  in either case, fall back to the less descriptive but more persistent sacct
-        #   (slurm cluster must have accounting storage enabled for sacct to work)
+        # Once a job leaves the controller, squeue can return no rows or
+        # an invalid job ID error. Try accounting if the cluster supports it.
         try:
             if desc := self._describe_squeue(app_id):
                 return desc
@@ -732,14 +728,14 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         )
 
     @staticmethod
-    def _squeue_pending_hostname(
+    def _squeue_fallback_hostname(
         job: dict[str, Any], job_resources: dict[str, Any] | None
     ) -> str:
-        """Hostname of a pending job across the squeue format generations."""
+        """Hostname when there is no allocation to inspect."""
         if job_resources is None:
             # SLURM 24.11.5+ returns job_resources=None for pending jobs
             # (issue #1101): check top-level fields
-            return job.get("nodes", "") or job.get("scheduled_nodes", "")
+            return job.get("nodes") or job.get("scheduled_nodes") or ""
         # NOTE: torchx launched jobs point to exactly one host; otherwise,
         # scheduled_nodes could be a node list expression
         # (eg. 'slurm-compute-node[0-20,21,45-47]')
@@ -802,10 +798,13 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
         # NOTE: This method contains multiple compatibility checks for different SLURM versions
         # due to API format changes across versions (20.02, 23.02, 24.05, 24.11+).
 
-        # squeue errors out with 'slurm_load_jobs error: Invalid job id specified'
-        # if the job does not exist or is finished (e.g. not in PENDING or RUNNING state)
         output = subprocess.check_output(
-            ["squeue", "--json", "-j", app_id], stderr=PIPE, encoding="utf-8"
+            ["squeue", "--json", "-j", app_id],
+            # The default filter may show only a successful component still
+            # in its epilog, hiding a failed sibling that has already exited.
+            env={**os.environ, "SQUEUE_STATES": "all"},
+            stderr=PIPE,
+            encoding="utf-8",
         )
         output_json = json.loads(output)
         jobs = output_json["jobs"]
@@ -832,7 +831,7 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
             state = get_appstate_from_job(job)
             states.add(state)
 
-            job_resources = job["job_resources"]
+            job_resources = job.get("job_resources")
 
             role = roles.setdefault(
                 role_name,
@@ -848,17 +847,18 @@ class SlurmScheduler(MultiWorkspaceMixin, Scheduler[SlurmOpts]):
                 RoleStatus(role_name, replicas=[]),
             )
 
-            if state == AppState.PENDING:
+            # A job cancelled before allocation also has no job_resources.
+            if state == AppState.PENDING or job_resources is None:
                 role.num_replicas += 1
                 role_status.replicas.append(
                     ReplicaStatus(
                         id=int(replica_id),
                         role=role_name,
                         state=state,
-                        hostname=self._squeue_pending_hostname(job, job_resources),
+                        hostname=self._squeue_fallback_hostname(job, job_resources),
                     )
                 )
-            else:  # state == AppState.RUNNING
+            else:
                 # NOTE: torchx schedules on slurm with sbatch + heterogenous job
                 # where each replica is a "sub-job" so `allocated_nodes` will always be 1
                 # but we deal with jobs that have not been launched with torchx
