@@ -14,7 +14,7 @@ import unittest
 from contextlib import contextmanager
 from importlib import resources
 from typing import Generator
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import torchx
 from torchx import specs
@@ -398,6 +398,123 @@ fi
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args, call(["scancel", "1234"], check=True))
 
+    @patch("subprocess.check_output")
+    def test_qualified_accounting(self, check_output: MagicMock) -> None:
+        check_output.side_effect = [
+            '{"jobs":[]}',
+            "JobID|JobName|State\n204+0|trainer-0|FAILED\n204+1|helper-0|COMPLETED\n",
+        ]
+        result = create_scheduler("test").describe("204;west")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.app_id, "204;west")
+        self.assertEqual(result.state, AppState.FAILED)
+        self.assertEqual(
+            [c.args[0] for c in check_output.call_args_list],
+            [
+                ["squeue", "--json", "--clusters=west", "--noheader", "-j", "204"],
+                ["sacct", "--parsable2", "--clusters=west", "-j", "204"],
+            ],
+        )
+
+    @patch.dict(os.environ, SLURM_CLUSTERS="west")
+    @patch("subprocess.run")
+    @patch("subprocess.check_output")
+    def test_accounting_uses_selected_cluster(
+        self, check_output: MagicMock, run: MagicMock
+    ) -> None:
+        scheduler = create_scheduler("test")
+        check_output.side_effect = [
+            '{"jobs":[]}',
+            "JobID|JobName|State\n204|trainer-0|FAILED\n",
+        ]
+        scheduler.describe("204")
+        self.assertIn("--clusters=west", check_output.call_args.args[0])
+        run.return_value.stdout = b'{"jobs":[]}'
+        scheduler.list()
+        self.assertIn("--clusters=west", run.call_args.args[0])
+
+    @patch.dict(os.environ, SLURM_CLUSTERS="east,west")
+    @patch("subprocess.run")
+    @patch("subprocess.check_output")
+    def test_single_job_requires_one_cluster(
+        self, check_output: MagicMock, run: MagicMock
+    ) -> None:
+        scheduler = create_scheduler("test")
+        check_output.return_value = json.dumps(
+            {
+                "jobs": [
+                    {
+                        "name": "trainer-0",
+                        "command": "train",
+                        "current_working_directory": "/tmp",
+                        "job_state": "PENDING",
+                    }
+                ]
+            }
+        )
+        for app_id in ("204", "204;ALL", "204;-1", "204;east,west"):
+            with (
+                self.subTest(app_id=app_id),
+                self.assertRaisesRegex(ValueError, "cluster"),
+            ):
+                scheduler.cancel(app_id)
+        self.assertFalse(check_output.called)
+        run.assert_not_called()
+
+        scheduler.cancel("204;west")
+        run.assert_called_once_with(["scancel", "--clusters=west", "204"], check=True)
+
+    @patch.dict(os.environ, SLURM_CLUSTERS="west,east")
+    @patch("subprocess.run")
+    def test_list_per_cluster_documents(self, run: MagicMock) -> None:
+        # With -M, squeue emits a separate JSON document for each cluster.
+        job = {"job_id": 204, "name": "trainer-0", "job_state": "PENDING"}
+        run.return_value.stdout = "\n".join(
+            json.dumps({"jobs": [dict(job, cluster=name)]}, indent=2)
+            for name in ("west", "east")
+        ).encode()
+        apps = create_scheduler("test")._list_squeue()
+        self.assertIn("--noheader", run.call_args.args[0])
+        self.assertEqual([app.app_id for app in apps], ["204;west", "204;east"])
+
+    @patch("subprocess.run")
+    def test_list_and_cancel_across_clusters(self, run: MagicMock) -> None:
+        scheduler = create_scheduler("test")
+        jobs = [
+            {
+                "cluster": cluster,
+                "job_id": 204,
+                "name": "trainer-0",
+                "het_job_id": {"set": True, "number": 204},
+                "job_state": ["RUNNING"],
+            }
+            for cluster in ("east", "west")
+        ]
+        run.return_value.stdout = json.dumps({"jobs": jobs}).encode()
+        apps = scheduler._list_squeue()
+        self.assertEqual([a.app_id for a in apps], ["204;east", "204;west"])
+        with patch(DESCRIBE_SQUEUE, return_value=DescribeAppResponse()):
+            scheduler.cancel(apps[1].app_id)
+        run.assert_called_with(["scancel", "--clusters=west", "204"], check=True)
+
+    def test_qualified_log_paths(self) -> None:
+        scheduler = create_scheduler("test")
+        with tmp_cwd():
+            for cluster in ("east", "west"):
+                os.mkdir(cluster)
+                _save_job_dir(f"204;{cluster}", cluster)
+                with open(f"{cluster}/slurm-204-trainer-0.out", "w") as f:
+                    f.write(cluster + "\n")
+            for cluster in ("east", "west"):
+                with (
+                    patch(DESCRIBE_SQUEUE, return_value=None),
+                    patch(DESCRIBE_SACCT, return_value=None),
+                ):
+                    logs = scheduler.log_iter(
+                        f"204;{cluster}", "trainer", streams=Stream.STDOUT
+                    )
+                    self.assertEqual(list(logs), [cluster + "\n"])
+
     @patch(DESCRIBE_SQUEUE, side_effect=CALLED_PROCESS_ERROR)
     @patch("subprocess.check_output")
     def test_describe_sacct_completed(
@@ -415,14 +532,20 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
 """.strip()
 
         scheduler = create_scheduler("foo")
-        out = scheduler.describe(app_id="1853")
+        with patch.dict(os.environ, SACCT_FORMAT="JobID,User"):
+            out = scheduler.describe(app_id="1853")
+            self.assertEqual(os.environ["SACCT_FORMAT"], "JobID,User")
 
         self.assertEqual(check_output.call_count, 1)
+        self.assertEqual(
+            check_output.call_args.kwargs["env"]["SACCT_FORMAT"], "JobID,State,JobName"
+        )
         self.assertEqual(
             check_output.call_args,
             call(
                 ["sacct", "--parsable2", "-j", "1853"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )
@@ -463,6 +586,7 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
             call(
                 ["sacct", "--parsable2", "-j", "1902"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )
@@ -501,6 +625,7 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
             call(
                 ["sacct", "--parsable2", "-j", "54"],
                 stderr=subprocess.PIPE,
+                env=ANY,
                 encoding="utf-8",
             ),
         )
@@ -509,6 +634,133 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
         self.assertEqual(out.app_id, "54")
         self.assertEqual(out.msg, "RUNNING")
         self.assertEqual(out.state, specs.AppState.RUNNING)
+
+    def test_describe_sacct_mixed_states(self) -> None:
+        scheduler = create_scheduler("test")
+        for first, second, expected, message in (
+            ("RUNNING", "COMPLETED", AppState.RUNNING, "RUNNING"),
+            ("PENDING", "COMPLETED", AppState.PENDING, "PENDING"),
+            ("RUNNING", "FAILED", AppState.RUNNING, "RUNNING"),
+            ("OUT_OF_MEMORY", "COMPLETED", AppState.FAILED, "OUT_OF_MEMORY"),
+            ("FAILED", "CANCELLED+", AppState.FAILED, "FAILED"),
+            ("CANCELLED by 42", "COMPLETED", AppState.CANCELLED, "CANCELLED by 42"),
+            ("COMPLETING", "COMPLETED", AppState.UNKNOWN, "COMPLETING"),
+        ):
+            rows = [f"1853+0|trainer-0|{first}", f"1853+1|server-0|{second}"]
+            for order in (rows, rows[::-1]):
+                with self.subTest(rows=order):
+                    output = "\n".join(
+                        ["JobID|JobName|State", *order, "1853+0.batch|batch|RUNNING"]
+                    )
+                    with patch("subprocess.check_output", return_value=output):
+                        desc = scheduler._describe_sacct("1853")
+                    assert desc is not None
+                    self.assertEqual(desc.state, expected)
+                    self.assertEqual(desc.msg, message)
+
+    def test_describe_squeue_mixed_states(self) -> None:
+        scheduler = create_scheduler("test")
+        worker = {
+            "name": "worker-0",
+            "command": "/bin/echo",
+            "current_working_directory": "/tmp",
+            "job_state": ["RUNNING"],
+            "job_resources": {"nodes": "node0"},
+        }
+        pending = dict(worker, name="worker-1", job_state="PENDING", job_resources=None)
+        for jobs in ([worker, pending], [pending, worker]):
+            with (
+                self.subTest(jobs=jobs),
+                patch(
+                    "subprocess.check_output", return_value=json.dumps({"jobs": jobs})
+                ),
+            ):
+                desc = scheduler._describe_squeue("1853")
+                assert desc is not None
+                self.assertEqual(desc.state, AppState.RUNNING)
+                self.assertEqual(
+                    {r.id: r.state for r in desc.roles_statuses[0].replicas},
+                    {0: AppState.RUNNING, 1: AppState.PENDING},
+                )
+
+    def test_describe_squeue_finished_component(self) -> None:
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"][:2]
+        jobs[0]["job_state"] = ["COMPLETED", "COMPLETING"]
+        jobs[1]["job_state"] = ["OUT_OF_MEMORY"]
+
+        def squeue(
+            *args: object, env: dict[str, str] | None = None, **kwargs: object
+        ) -> str:
+            # The default queue still shows the job in its epilog, but
+            # filters out the failed replica once its cleanup has finished.
+            rows = jobs if env and env.get("SQUEUE_STATES") == "all" else jobs[:1]
+            return json.dumps({"jobs": rows})
+
+        with patch("subprocess.check_output", side_effect=squeue):
+            desc = create_scheduler("test").describe("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.FAILED)
+
+    def test_describe_squeue_cancelled_before_allocation(self) -> None:
+        job = {
+            "name": "trainer-0",
+            "command": "/bin/echo",
+            "current_working_directory": "/tmp",
+            "job_state": ["CANCELLED"],
+            "job_resources": None,
+            "nodes": "",
+        }
+        with patch("subprocess.check_output", return_value=json.dumps({"jobs": [job]})):
+            desc = create_scheduler("test").describe("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.CANCELLED)
+        replica = desc.roles_statuses[0].replicas[0]
+        self.assertEqual(replica.state, AppState.CANCELLED)
+        self.assertEqual(replica.hostname, "")
+
+    def test_describe_squeue_renamed_component(self) -> None:
+        scheduler = create_scheduler("test")
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"][:2]
+        jobs[0]["job_state"] = ["COMPLETED"]
+        jobs[1].update(name="renamed-worker", job_state=["RUNNING"])
+        for app_id in ("204", "204;west"):
+            for rows in (jobs, jobs[1:]):
+                with (
+                    self.subTest(app_id=app_id, components=len(rows)),
+                    patch(
+                        "subprocess.check_output",
+                        return_value=json.dumps({"jobs": rows}),
+                    ),
+                ):
+                    desc = scheduler._describe_squeue(app_id)
+                    assert desc is not None
+                    self.assertEqual(desc.app_id, app_id)
+                    self.assertEqual(desc.state, AppState.RUNNING)
+                    self.assertEqual(
+                        [role.name for role in desc.roles],
+                        ["trainer"] if len(rows) == 2 else [],
+                    )
+
+    def test_describe_sacct_renamed_component(self) -> None:
+        output = (
+            "JobID|JobName|State\n"
+            "204+0|trainer-0|COMPLETED\n"
+            "204+1|renamed-worker|OUT_OF_MEMORY\n"
+        )
+        with patch("subprocess.check_output", return_value=output):
+            desc = create_scheduler("test")._describe_sacct("204")
+        assert desc is not None
+        self.assertEqual(desc.state, AppState.FAILED)
+        self.assertEqual(desc.msg, "OUT_OF_MEMORY")
+        self.assertEqual([role.name for role in desc.roles], ["trainer"])
 
     def test_describe_squeue(self) -> None:
         with (
@@ -626,6 +878,63 @@ JobID|JobName|Partition|Account|AllocCPUS|State|ExitCode
             ],
             scheduler.list(),
         )
+
+    @patch("subprocess.run")
+    def test_list_squeue_component_states(self, run: MagicMock) -> None:
+        # Exercise the same four-component job as describe(), including a
+        # response where only a non-leader component remains in the queue.
+        jobs = json.loads(
+            resources.files(__package__)
+            .joinpath("slurm-squeue-output.json")
+            .read_text()
+        )["jobs"]
+        jobs[0]["job_state"] = ["COMPLETED"]
+        scheduler = create_scheduler("test")
+        for rows, name in [
+            (jobs, "trainer-0"),
+            (jobs[::-1], "trainer-0"),
+            (jobs[1:], ""),
+        ]:
+            with self.subTest(order=[row["job_id"] for row in rows]):
+                run.return_value.stdout = json.dumps({"jobs": rows}).encode()
+                self.assertEqual(
+                    scheduler._list_squeue(),
+                    [ListAppResponse(app_id="204", state=AppState.RUNNING, name=name)],
+                )
+
+    @patch("subprocess.run")
+    def test_list_sacct_component_states(self, run: MagicMock) -> None:
+        scheduler = create_scheduler("test")
+        trainer = {
+            "job_id": 204,
+            "het": {"job_id": 204},
+            "state": {"current": "COMPLETED"},
+        }
+        helper = {
+            "job_id": 205,
+            "het": {"job_id": 204},
+            "state": {"current": ["OUT_OF_MEMORY"]},
+        }
+        for components in ([trainer, helper], [helper, trainer]):
+            with self.subTest(components=components):
+                rows = [
+                    *components,
+                    dict(trainer, cluster="other"),
+                    {
+                        "job_id": 206,
+                        "het": {"job_id": 0},
+                        "state": {"current": "PENDING"},
+                    },
+                ]
+                run.return_value.stdout = json.dumps({"jobs": rows}).encode()
+                self.assertEqual(
+                    scheduler.list(),
+                    [
+                        ListAppResponse(app_id="204", state=AppState.FAILED),
+                        ListAppResponse(app_id="204;other", state=AppState.SUCCEEDED),
+                        ListAppResponse(app_id="206", state=AppState.PENDING),
+                    ],
+                )
 
     @patch("subprocess.run")
     def test_list_squeue(self, run: MagicMock) -> None:
