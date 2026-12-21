@@ -327,18 +327,17 @@ class _LocalReplica:
 
     error_file: str
 
-    def terminate(self, *, rollback: bool = False) -> None:
-        """
-        terminates the underlying process for this replica
-        closes stdout and stderr file handles
-        safe to call multiple times
-        """
+    def signal_terminate(self) -> None:
+        """Signal the process group without blocking on log forwarding."""
         # safe to call terminate on a process that already died
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)
         except ProcessLookupError as e:
             log.debug("process %s already got terminated", self.proc.pid)
 
+    def terminate(self, *, rollback: bool = False) -> None:
+        """Signal any remaining group members and close the replica's logs."""
+        self.signal_terminate()
         for stream in (self.stdout, self.stderr, self.combined):
             if stream is None:
                 continue
@@ -402,10 +401,11 @@ class _LocalAppDef:
         can be reaped before propagating the submission error.
         """
 
-        # Stage #1: SIGTERM
+        # Stage #1: SIGTERM. A worker may log while waiting for peers to
+        # shut down. Keep Tee running until the replica has exited.
         for replicas in self.role_replicas.values():
             for r in replicas:
-                r.terminate(rollback=rollback)
+                r.signal_terminate()
 
         timeout = 10  # seconds
         end = time.monotonic() + timeout

@@ -335,6 +335,39 @@ class LocalDirectorySchedulerTest(unittest.TestCase, LocalSchedulerTestUtil):
             self.assertFalse(tee.thread.is_alive())
             self.assertTrue(tee.out.closed)
 
+    def test_launch_rollback_drains_shutdown_output(self) -> None:
+        app = AppDef(
+            name="partial",
+            roles=[
+                Role("worker", image=self.test_dir, entrypoint="train", num_replicas=2)
+            ],
+        )
+        worker = MagicMock()
+        with (
+            patch.object(
+                self.scheduler,
+                "run_local_job",
+                side_effect=[worker, FileNotFoundError()],
+            ) as launch,
+            patch("torchx.schedulers.local_scheduler.os.killpg"),
+        ):
+
+            def shutdown(timeout: float | None = None) -> int:
+                # A worker can write diagnostics after SIGTERM, before it exits.
+                if timeout is not None:
+                    stdout = launch.call_args_list[0].kwargs["stdout"]
+                    with open(stdout.name, "ab") as out:
+                        out.write(b"worker shutting down\n")
+                return 0
+
+            worker.wait.side_effect = shutdown
+            with self.assertRaises(FileNotFoundError):
+                self.scheduler.submit(app, cfg={})
+
+        stdout = launch.call_args_list[0].kwargs["stdout"]
+        with open(join(os.path.dirname(stdout.name), "combined.log"), "rb") as log:
+            self.assertEqual(log.read(), b"worker shutting down\n")
+
     def test_log_close_error_does_not_interrupt_launch_rollback(self) -> None:
         app = AppDef(
             name="partial",
