@@ -849,8 +849,21 @@ class LocalScheduler(Scheduler[Opts]):
                 gpu_cmd.split(), capture_output=True, text=True, check=True
             )
             log.debug("cmd `%s` returned: %s", gpu_cmd, result)
-            gpus_info = [gpu_info for gpu_info in result.stdout.split("\n") if gpu_info]
-            return len(gpus_info)
+            # The caller assigns 0..count-1. A MIG listing includes both
+            # the parent GPU and its instances, so counting lines would
+            # invent device ordinals.
+            count = 0
+            for line in result.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if not line.startswith(f"GPU {count}:"):
+                    log.warning(
+                        "Cannot infer consecutive GPU ordinals from %s", gpu_cmd
+                    )
+                    return 0
+                count += 1
+            return count
         except subprocess.CalledProcessError as e:
             log.exception("got exception while listing GPUs: %s", e.stderr)
             return 0
@@ -873,8 +886,11 @@ class LocalScheduler(Scheduler[Opts]):
         in the scheduler runcfg.
 
         .. note::
-            If the host's device count is less than the total number of requested GPUs,
-            then ``CUDA_VISIBLE_DEVICES`` is NOT set (even if ``auto_set_cuda_visible_devices=True``).
+            If the scheduler inherits a list of GPU ordinals in
+            ``CUDA_VISIBLE_DEVICES``, it assigns only those devices, in that order.
+            The scheduler leaves replica environments unchanged if there are too
+            few devices, the inherited mask uses UUIDs, or ``nvidia-smi -L`` does
+            not list consecutive GPU ordinals starting at zero (e.g. MIG instances).
 
         .. note::
             This method either sets ``CUDA_VISIBLE_DEVICES`` on all gpu roles or doesn't
@@ -897,11 +913,12 @@ class LocalScheduler(Scheduler[Opts]):
 
         """
 
-        total_requested_gpus = 0  # total number of gpus for the app
-
-        for role in app.roles:
-            gpus = role.num_replicas * role.resource.gpu
-            total_requested_gpus += gpus
+        # Match the assignment loop below. The default NULL_RESOURCE has gpu=-1.
+        total_requested_gpus = sum(
+            role.num_replicas * role.resource.gpu
+            for role in app.roles
+            if role.resource.gpu > 0
+        )
 
         if not cfg.auto_set_cuda_visible_devices or total_requested_gpus <= 0:
             if total_requested_gpus > 0:
@@ -921,8 +938,18 @@ set the `auto_set_cuda_visible_devices = True` scheduler runopt
                 )
             return
 
-        device_count = self._cuda_device_count()
-        if total_requested_gpus > device_count:
+        devices = [str(i) for i in range(self._cuda_device_count())]
+        inherited = os.getenv(ENV_CUDA_VISIBLE_DEVICES)
+        if inherited is not None:
+            # Do not turn an empty mask or an invalid entry into access to
+            # other GPUs. Leave opaque identifiers (e.g. UUIDs) to CUDA.
+            mask = inherited.split(",")
+            if len(set(mask)) != len(mask) or not set(mask).issubset(devices):
+                log.warning("Cannot split inherited CUDA_VISIBLE_DEVICES=%r", inherited)
+                return
+            devices = mask
+
+        if total_requested_gpus > len(devices):
             log.warning(
                 """\n
 ======================================================================
@@ -933,7 +960,7 @@ number of requested GPUs: %s
 Reduce requested GPU resources or use a host with more GPUs
 ======================================================================
                 """,
-                device_count,
+                len(devices),
                 total_requested_gpus,
             )
             return
@@ -945,10 +972,10 @@ Reduce requested GPU resources or use a host with more GPUs
                 continue
 
             role_replicas = role_params[role.name]
-            for replica_id, replica in enumerate(role_replicas):
+            for replica in role_replicas:
                 end_idx = start_idx + role.resource.gpu
                 replica.env[ENV_CUDA_VISIBLE_DEVICES] = ",".join(
-                    list(str(idx) for idx in range(start_idx, end_idx))
+                    devices[start_idx:end_idx]
                 )
                 start_idx = end_idx
 
