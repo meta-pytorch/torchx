@@ -435,19 +435,11 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
             )
             states.append(state)
 
-        if all(is_terminal(state) for state in states):
-            if all(state == AppState.SUCCEEDED for state in states):
-                state = AppState.SUCCEEDED
-            else:
-                state = AppState.FAILED
-        else:
-            state = next(state for state in states if not is_terminal(state))
-
         return DescribeAppResponse(
             app_id=app_id,
             roles=list(roles.values()),
             roles_statuses=list(roles_statuses.values()),
-            state=state,
+            state=_aggregate_replica_states(states),
         )
 
     def log_iter(
@@ -487,15 +479,27 @@ class DockerScheduler(DockerWorkspaceMixin, Scheduler[Opts]):
             return logs
 
     def list(self, cfg: Mapping[str, CfgVal] | None = None) -> list[ListAppResponse]:
-        unique_apps = {
-            ListAppResponse(
-                app_id=cntr.labels[LABEL_APP_ID], state=self._get_app_state(cntr)
-            )
-            for cntr in self._docker_client.containers.list(
-                all=True, filters={"label": LABEL_APP_ID}
-            )
-        }
-        return list(unique_apps)
+        states_by_app: dict[str, list[AppState]] = {}
+        for container in self._docker_client.containers.list(
+            all=True, filters={"label": LABEL_APP_ID}
+        ):
+            app_id = container.labels[LABEL_APP_ID]
+            states_by_app.setdefault(app_id, []).append(self._get_app_state(container))
+
+        return [
+            ListAppResponse(app_id=app_id, state=_aggregate_replica_states(states))
+            for app_id, states in states_by_app.items()
+        ]
+
+
+def _aggregate_replica_states(states: list[AppState]) -> AppState:
+    """Report the first non-terminal replica until all replicas have exited."""
+    for state in states:
+        if not is_terminal(state):
+            return state
+    if all(state == AppState.SUCCEEDED for state in states):
+        return AppState.SUCCEEDED
+    return AppState.FAILED
 
 
 def _to_str(a: str | bytes) -> str:
