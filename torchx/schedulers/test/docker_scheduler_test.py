@@ -729,3 +729,26 @@ class DockerSchedulerTest(unittest.TestCase):
             apps,
             msg="containers sharing an app-id must dedupe to one ListAppResponse",
         )
+
+    def test_list_aggregates_mixed_replica_states_per_app(self) -> None:
+        client = MagicMock()
+        client.containers.list.return_value = [
+            _mock_container(app_id="training", role="helper", status="exited"),
+            _mock_container(app_id="done", role="helper", status="exited"),
+            _mock_container(app_id="training", status="running"),
+            _mock_container(app_id="done", status="exited", exit_code=1),
+        ]
+
+        with patch.object(DockerScheduler, "_docker_client", client):
+            apps = self.scheduler.list()
+
+        self.assertCountEqual(
+            [
+                ListAppResponse(app_id="training", state=AppState.RUNNING),
+                ListAppResponse(app_id="done", state=AppState.FAILED),
+            ],
+            apps,
+        )
+        client.containers.list.assert_called_once_with(
+            all=True, filters={"label": LABEL_APP_ID}
+        )
