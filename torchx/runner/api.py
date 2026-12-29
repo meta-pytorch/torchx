@@ -624,19 +624,21 @@ class Runner:
                     # NOTE: torchx originally took workspace as a runner arg and only applied the workspace to role[0]
                     # later, torchx added support for the workspace attr in Role
                     # for BC, give precedence to the workspace argument over the workspace attr for role[0]
-                    if app.roles[0].workspace:
-                        logger.info(
-                            "Overriding role[%d] (%s) workspace to `%s`"
-                            "To use the role's workspace attr pass: --workspace='' from CLI or workspace=None programmatically.",
-                            0,
-                            role.name,
-                            str(app.roles[0].workspace),
-                        )
-                    app.roles[0].workspace = (
+                    new_workspace = (
                         Workspace.from_str(workspace)
                         if isinstance(workspace, str)
                         else workspace
                     )
+                    if app.roles[0].workspace:
+                        logger.info(
+                            "overriding role[0] (`%s`) workspace `%s` with `%s`;"
+                            " to use the role's workspace attr pass --workspace=''"
+                            " from the CLI or workspace=None programmatically",
+                            app.roles[0].name,
+                            app.roles[0].workspace,
+                            new_workspace,
+                        )
+                    app.roles[0].workspace = new_workspace
 
                 sched.build_workspaces(app.roles, resolved_cfg)
 
