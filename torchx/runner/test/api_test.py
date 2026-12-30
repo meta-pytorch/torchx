@@ -733,6 +733,26 @@ class RunnerTest(TestWithTmpDir):
             self.assertEqual("bar_new", roles[1].image)
             self.assertEqual("//bar", roles[1].env["SRC_WORKSPACE"])
 
+    def test_dryrun_logs_workspace_override_of_role0(self, _: MagicMock) -> None:
+        # role[0] is not the last role, so the log must not name the last role
+        # and must show the workspace that replaces role[0]'s own
+        builds: list[str] = []
+        app = AppDef(
+            "ignored",
+            roles=[self._role("trainer", "foo", "//role"), self._role("ps", "bar")],
+        )
+        with self._workspace_runner(builds) as runner:
+            with self.assertLogs("torchx.runner.api", level="INFO") as logs:
+                runner.dryrun(app, "builds-img", workspace="//arg")
+
+        self.assertEqual(["//arg"], builds)
+        (msg,) = [
+            r.getMessage()
+            for r in logs.records
+            if "overriding" in r.getMessage().lower()
+        ]
+        self.assertIn("role[0] (`trainer`) workspace `//role` with `//arg`", msg)
+
     @staticmethod
     def _workspace_runner(builds: list[str]) -> Runner:
         return Runner(
